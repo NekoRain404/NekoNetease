@@ -498,13 +498,7 @@ impl Monitor {
         }
         let snapshot = {
             let state = lock_state(&self.player_state);
-            PlaybackSnapshot {
-                track: state
-                    .current_track()
-                    .filter(|track| !track.file_path.is_empty())
-                    .map(|track| (track.id, state.position_ms)),
-                playback: state.to_persisted(),
-            }
+            PlaybackSnapshot { track: state.local_position(), playback: state.to_persisted() }
         };
         (self.save)(snapshot).await;
     }

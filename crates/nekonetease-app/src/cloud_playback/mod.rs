@@ -52,6 +52,7 @@ pub struct CloudPlayback {
     listening_generation: Arc<AtomicU64>,
     decoder_generation: Arc<AtomicU64>,
     active_stream_ticket: Arc<RwLock<Option<ActiveStreamTicket>>>,
+    cache_downloads: crate::library::cloud_cache::CacheDownloads,
 }
 
 impl CloudPlayback {
@@ -89,6 +90,7 @@ impl CloudPlayback {
             listening_generation: Arc::new(AtomicU64::new(0)),
             decoder_generation: Arc::new(AtomicU64::new(0)),
             active_stream_ticket: Arc::new(RwLock::new(None)),
+            cache_downloads: crate::library::cloud_cache::CacheDownloads::default(),
         }
     }
 

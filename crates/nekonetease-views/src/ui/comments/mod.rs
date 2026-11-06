@@ -5,6 +5,7 @@
 //! keep a page landing after a sort switch or a close out of the thread now on screen.
 
 mod callbacks;
+mod lifecycle;
 mod like;
 #[cfg(test)]
 #[path = "tests/like_tests.rs"]
@@ -24,7 +25,6 @@ mod paging_tests;
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -34,8 +34,7 @@ use nekonetease_ui::{AppWindow, CommentRow, Comments};
 
 use crate::ui::remote_covers::RemoteCoverThumbs;
 
-static REQUEST: AtomicU64 = AtomicU64::new(0);
-static REPLIES_REQUEST: AtomicU64 = AtomicU64::new(0);
+static REQUESTS: lifecycle::Requests = lifecycle::Requests::new();
 
 /// Wires the surface's callbacks. Safe to call once per window; repeated calls replace the
 /// handlers rather than stacking them.
@@ -61,6 +60,7 @@ pub fn install(ui: &AppWindow, state: &AppState) {
 /// Opens the thread over whatever page was there. The caller sets the token it owns.
 pub fn open(ui: &AppWindow, state: &AppState, thread: CommentThread, title: &str) {
     let comments = ui.global::<Comments>();
+    REQUESTS.invalidate_composer();
     reset(&ui.global::<Comments>());
     comments.set_open(true);
     comments.set_title(SharedString::from(title));
@@ -73,6 +73,7 @@ pub fn open(ui: &AppWindow, state: &AppState, thread: CommentThread, title: &str
 
 /// Closes the surface and drops every model, so a reopen starts from the first page.
 pub fn close(ui: &AppWindow) {
+    REQUESTS.invalidate_composer();
     next_request();
     next_replies_request();
     let comments = ui.global::<Comments>();
@@ -98,6 +99,9 @@ pub(super) fn close_replies(ui: &AppWindow) {
     comments.set_replies_error(SharedString::default());
     comments.set_replies(empty_rows());
     comments.set_replies_parent_id(SharedString::default());
+    comments.set_replies_has_more(false);
+    comments.set_replies_total(0);
+    comments.set_replies_cursor(SharedString::default());
 }
 
 /// The thread the surface is pointed at. A close or a stale global between two opens answers
@@ -137,30 +141,34 @@ pub(super) fn replace_rows(model: &ModelRc<CommentRow>, rows: Vec<CommentRow>) {
 }
 
 pub(super) fn next_request() -> u64 {
-    REQUEST.fetch_add(1, Ordering::Relaxed) + 1
+    REQUESTS.rows.advance()
 }
 
 pub(super) fn request_token() -> u64 {
-    REQUEST.load(Ordering::Relaxed)
+    REQUESTS.rows.current()
 }
 
 pub(super) fn is_current(token: u64) -> bool {
-    REQUEST.load(Ordering::Relaxed) == token
+    REQUESTS.rows.current() == token
 }
 
 pub(super) fn next_replies_request() -> u64 {
-    REPLIES_REQUEST.fetch_add(1, Ordering::Relaxed) + 1
+    REQUESTS.replies.advance()
 }
 
 pub(super) fn replies_token() -> u64 {
-    REPLIES_REQUEST.load(Ordering::Relaxed)
+    REQUESTS.replies.current()
 }
 
 pub(super) fn replies_are_current(token: u64) -> bool {
-    REPLIES_REQUEST.load(Ordering::Relaxed) == token
+    REQUESTS.replies.current() == token
 }
 
 fn reset(comments: &Comments) {
+    comments.set_draft(SharedString::default());
+    comments.set_reply_to_id(SharedString::default());
+    comments.set_reply_to_author(SharedString::default());
+    comments.set_posting(false);
     comments.set_draft_count(0);
     comments.set_rows(empty_rows());
     comments.set_replies(empty_rows());
@@ -175,6 +183,9 @@ fn reset(comments: &Comments) {
     comments.set_replies_loading(false);
     comments.set_replies_error(SharedString::default());
     comments.set_replies_parent_id(SharedString::default());
+    comments.set_replies_has_more(false);
+    comments.set_replies_total(0);
+    comments.set_replies_cursor(SharedString::default());
 }
 
 fn thread_kind(thread: CommentThread) -> &'static str {

@@ -10,16 +10,18 @@ export component MvQualityMenu inherits Rectangle {
     // The `PopupHighlight` discriminator; the host reads the same id back to hold its chrome up
     // while the menu is open.
     in property <string> menu-id;
+    in property <bool> enabled: true;
     in property <string> tooltip-text;
 
-    out property <bool> hovered: menu.hovered;
+    out property <bool> hovered: root.enabled && menu.hovered;
 
     width: menu.width;
     height: menu.height;
 
     menu := PillOverflowMenu {
+        enabled: root.enabled;
         menu-id: root.menu-id;
-        label: "\{MvPlayer.quality}p";
+        label: MvPlayer.quality-loading ? @tr("Loading…") : "\{MvPlayer.quality}p";
         icon: "";
         min-menu-width: 120px;
         tooltip-text: root.tooltip-text;

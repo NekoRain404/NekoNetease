@@ -417,3 +417,20 @@ fn comment_write_routes_are_the_ones_api_enhanced_names() {
     const { assert!(!ep::COMMENT_REPLY.read_only) };
     const { assert!(!ep::COMMENT_DELETE.read_only) };
 }
+
+#[test]
+fn floor_cursor_uses_server_time_instead_of_guessing_from_boundary_rows()
+-> crate::netease::Result<()> {
+    let page = decode_comment_page(
+        &json!({"data": {"comments": [
+        {"commentId": 1, "time": 1_700_000_000_000_i64},
+        {"commentId": 2, "time": 1_700_000_000_000_i64}
+    ], "time": 1_700_000_000_001_i64, "hasMore": true, "totalCount": 45}}),
+        CommentSort::Time,
+        20,
+    )?;
+    assert_eq!(page.next_cursor, Some(1_700_000_000_001));
+    assert!(page.more);
+    assert_eq!(page.total, 45);
+    Ok(())
+}

@@ -1,0 +1,71 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { Social } from "../../globals/social.slint";
+import { Playlists } from "../../globals/playlists.slint";
+import { EntityCard } from "../../components/grid/entity-card.slint";
+import { OverlayScrollbar } from "../../components/overlay-scrollbar.slint";
+
+// The viewport keeps the full strip width, but only a screenful plus a card on either side
+// builds delegates and requests covers. Paging must not instantiate every playlist accumulated
+// while browsing a large profile.
+export component SocialProfilePlaylistRail inherits Rectangle {
+    height: 168px;
+    clip: true;
+
+    private property <length> card-width: 132px;
+    private property <length> card-stride: root.card-width + Theme.pad-md;
+    private property <int> first-card: min(max(0, Social.playlists.length - 1),
+        max(0, Math.floor(-sv.viewport-x / root.card-stride) - 1));
+    private property <int> visible-cards: min(Social.playlists.length - root.first-card,
+        Math.ceil(sv.visible-width / root.card-stride) + 2);
+
+    sv := ScrollView {
+        width: 100%;
+        height: 100%;
+        horizontal-scrollbar-policy: always-off;
+        vertical-scrollbar-policy: always-off;
+        mouse-drag-pan-enabled: false;
+        viewport-height: self.height;
+        viewport-width: max(self.width,
+            Social.playlists.length * root.card-stride - Theme.pad-md);
+
+        Rectangle {
+            width: sv.viewport-width;
+            height: 160px;
+
+            for slot in root.visible-cards: card := EntityCard {
+                private property <int> playlist-index: root.first-card + slot;
+                x: self.playlist-index * root.card-stride;
+                y: 0;
+                artwork-path: Social.playlists[self.playlist-index].artwork-path;
+                cover: Social.request-cover(
+                    Social.playlists[self.playlist-index].artwork-path,
+                    Social.remote-covers-generation,
+                );
+                title: Social.playlists[self.playlist-index].title;
+                subtitle: Social.playlists[self.playlist-index].subtitle;
+                card-width: root.card-width;
+                card-height: 160px;
+                fallback-icon: "queue_music";
+                clicked => {
+                    // Closing releases the model, so resolve this card's identity first.
+                    let id = Social.playlists[card.playlist-index].id;
+                    Social.close();
+                    Playlists.open-playlist(id);
+                }
+            }
+        }
+    }
+
+    OverlayScrollbar {
+        horizontal: true;
+        x: 0;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: 8px;
+        visible-size: sv.visible-width;
+        content-size: sv.viewport-width;
+        offset: -sv.viewport-x;
+        scroll-to(o) => { sv.viewport-x = -o; }
+    }
+}

@@ -40,8 +40,8 @@ pub(crate) struct Shared {
     pub wake: Arc<WakeHandle>,
 }
 
-/// The mpv handle an external thread may wake. Stored as an address because the handle is
-/// created before this value is shared and must outlive every wake.
+/// The mpv handle an external thread may wake. The address lock spans each wake so clearing
+/// it waits for in-flight calls before the event thread destroys mpv.
 #[derive(Default)]
 pub(crate) struct WakeHandle {
     address: Mutex<Option<usize>>,
@@ -65,11 +65,11 @@ impl WakeHandle {
         reason = "libmpv2 registers its wakeup callback in terms of this handle, which has no safe setter on `&Mpv`"
     )]
     pub fn wake(&self) {
-        let address = *self.lock();
-        let Some(address) = address else { return };
-        // SAFETY: installed by the event thread for the life of its `Mpv`, and cleared
-        // before that handle drops. libmpv documents `mpv_wakeup` as callable from any
-        // thread and safe to race with its own event loop.
+        let guard = self.lock();
+        let Some(address) = *guard else { return };
+        // SAFETY: the event thread clears the address before dropping its `Mpv`, and the
+        // guard above excludes that clear until this call returns. libmpv permits waking
+        // from any thread alongside its event loop.
         unsafe {
             libmpv2_sys::mpv_wakeup(std::ptr::with_exposed_provenance_mut(address));
         }
@@ -315,7 +315,8 @@ fn open(
         args.push(start);
     }
     if let Err(error) = mpv.command("loadfile", &args) {
-        log::warn!("MV could not open {url}: {}", mpv_error_text(&error));
+        // Stream URLs may contain signed credentials; the mpv error is sufficient context.
+        log::warn!("MV could not open the video stream: {}", mpv_error_text(&error));
         end_session(
             shared,
             control,

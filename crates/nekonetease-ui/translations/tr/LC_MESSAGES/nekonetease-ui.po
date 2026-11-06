@@ -3118,6 +3118,10 @@ msgstr "Sistem destekliyorsa GPU müzik videolarını çözsün"
 msgid "Loading video…"
 msgstr "Video yükleniyor…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Ses Düzeyi: %{}"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Klipler"

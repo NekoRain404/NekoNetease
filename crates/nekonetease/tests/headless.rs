@@ -37,8 +37,12 @@ async fn headless_scan_persists_track() -> Result<(), AppError> {
         PathBuf::from(env!("NEKONETEASE_REPO_ROOT")).join("crates/nekonetease/tests/fixtures");
     assert!(fixtures.join("silence-1s.flac").exists(), "fixture missing — regenerate with ffmpeg");
 
+    let music = tmp.path().join("music");
+    std::fs::create_dir(&music)?;
+    let file = music.join("silence-1s.flac");
+    std::fs::copy(fixtures.join("silence-1s.flac"), &file)?;
     let folder =
-        library::settings::add_folder(&state, fixtures.to_string_lossy().into_owned()).await?;
+        library::settings::add_folder(&state, music.to_string_lossy().into_owned()).await?;
 
     let outcome = library::scan::scan_folder(&state, folder.id, OnStop::Keep).await?;
     assert_eq!(
@@ -54,5 +58,15 @@ async fn headless_scan_persists_track() -> Result<(), AppError> {
     assert_eq!(row.title, "Silence Fixture");
     assert_eq!(row.artist.as_deref(), Some("Test Artist"));
     assert_eq!(row.album.as_deref(), Some("Test Album"));
+
+    let changed = state.library_changed.subscribe();
+    std::fs::remove_file(file)?;
+    let emptied = library::scan::scan_folder(&state, folder.id, OnStop::Keep).await?;
+    assert_eq!(emptied, ScanOutcome::Completed { inserted: 0 });
+    assert_eq!(
+        library::tracks::get_tracks(&state.db).await?,
+        Vec::<nekonetease_core::entities::track::TrackListRow>::new()
+    );
+    assert!(changed.has_changed().unwrap_or(false), "an emptied library refreshes its views");
     Ok(())
 }

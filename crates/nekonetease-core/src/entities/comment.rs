@@ -55,4 +55,6 @@ pub struct CommentPage {
     pub total: u64,
     pub more: bool,
     pub hot: bool,
+    /// Opaque time cursor supplied by a reply-floor response; absent for offset pages.
+    pub next_cursor: Option<i64>,
 }

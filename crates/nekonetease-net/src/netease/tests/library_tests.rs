@@ -184,3 +184,35 @@ fn playback_prefers_v1_and_keeps_the_legacy_route_registered() {
     assert_eq!(ep::STREAM.path, "/api/song/enhance/player/url");
     assert_eq!(ep::STREAM.protocol, Protocol::Eapi);
 }
+
+#[tokio::test]
+async fn the_owned_picker_reads_all_raw_pages_even_when_a_page_has_no_owned_rows() -> Result<()> {
+    use super::favorites::collect_created_playlists;
+    let mut offsets = Vec::new();
+    let rows = collect_created_playlists(55, |offset| {
+        offsets.push(offset);
+        let page = match offset {
+            0 => json!({"playlist": (1..=30).map(|id| json!({"id": id, "name": "Collected", "creator": {"userId": 8}})).collect::<Vec<_>>(), "more": true}),
+            30 => json!({"playlist": (31..=60).map(|id| json!({"id": id, "name": "Owned", "creator": {"userId": 55}})).collect::<Vec<_>>(), "more": true}),
+            _ => json!({"playlist": [{"id": 61, "name": "Last owned", "creator": {"userId": 55}}], "more": false}),
+        };
+        async move { Ok(page) }
+    }).await?;
+    assert_eq!(offsets, [0, 30, 60]);
+    assert_eq!(rows.len(), 31);
+    assert_eq!(rows.last().map(|row| row.id), Some(61));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owned_picker_page_failure_is_not_silently_published_as_a_partial_list() {
+    use super::favorites::collect_created_playlists;
+    let result = collect_created_playlists(55, |offset| async move {
+        if offset == 0 {
+            Ok(json!({"playlist": [{"id": 1, "name": "Owned", "creator": {"userId": 55}}], "more": true}))
+        } else {
+            Err(crate::netease::Error::InvalidResponse)
+        }
+    }).await;
+    assert!(result.is_err());
+}

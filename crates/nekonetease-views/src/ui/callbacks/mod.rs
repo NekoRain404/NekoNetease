@@ -15,6 +15,7 @@ pub(in crate::ui) mod card_selection;
 mod clipboard;
 pub(in crate::ui) mod cloud_mvs;
 mod cloud_mvs_player;
+pub(super) use cloud_mvs_player::retire_playback_requests;
 pub(in crate::ui) mod cloud_tracks;
 pub(in crate::ui) mod cross_tab_nav;
 mod dialog_closed;

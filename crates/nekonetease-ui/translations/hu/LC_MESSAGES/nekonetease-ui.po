@@ -3113,6 +3113,10 @@ msgstr "A GPU dekódolhatja a videóklipeket, ha a rendszer támogatja"
 msgid "Loading video…"
 msgstr "Videó betöltése…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Hangerő: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Videóklipek"

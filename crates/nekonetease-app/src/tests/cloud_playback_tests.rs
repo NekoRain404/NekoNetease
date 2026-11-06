@@ -273,3 +273,60 @@ fn a_non_range_cdn_response_reaches_the_buffered_decoder() -> Result<(), Box<dyn
     server.join().map_err(|_| std::io::Error::other("media server panicked"))??;
     Ok(())
 }
+
+/// Goes through the real orchestration and deck handoff, without an online session or ticket.
+#[tokio::test]
+async fn a_complete_offline_entry_starts_without_an_api_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = crate::state::fixtures::TestPlayback::empty().await?;
+    let paths = &fixture.ctx.paths;
+    let bytes =
+        std::fs::read(std::path::Path::new(nekonetease_testkit::ASSETS_DIR).join("silence.flac"))?;
+    let dir = crate::library::cloud_cache::cache_dir(paths).join("42");
+    let media = crate::library::cloud_cache::write_entry(
+        &dir,
+        7,
+        Quality::Lossless,
+        "flac",
+        std::io::Cursor::new(&bytes),
+        u64::MAX - 1,
+    )?;
+    let mut summary = track_summary(
+        Song { id: 7, name: "Offline".into(), duration_ms: 1000, ..Song::default() },
+        None,
+        false,
+    );
+    summary.stream = Some(nekonetease_core::entities::track::StreamInfo {
+        format: "flac".into(),
+        level: Quality::Lossless,
+        size_bytes: Some(u64::try_from(bytes.len())?),
+    });
+    crate::library::cloud_cache::offline::record(&paths.data_dir, 42, &media, summary)?;
+    assert!(
+        crate::library::cloud_cache::offline::lookup(&paths.data_dir, 43, 7, Quality::Lossless)
+            .is_none()
+    );
+    let cloud = crate::cloud::tests::service_with_offline_account(42);
+    let playback = super::CloudPlayback::new(
+        cloud,
+        reqwest::Client::new(),
+        paths.data_dir.join("netease-artwork"),
+        fixture.ctx.engine.clone(),
+        fixture.ctx.player_state.clone(),
+        fixture.ctx.sinks.clone(),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        playback.play(7, Quality::Lossless, 0.5, 1.0, None),
+    )
+    .await??;
+    assert!(result.started);
+    assert!(!result.trial);
+    assert_eq!(result.served_level, Some(Quality::Lossless));
+    let state = nekonetease_engine::player::engine::state::lock_state(&fixture.ctx.player_state);
+    assert_eq!(state.source.as_ref().map(|track| track.title.as_str()), Some("Offline"));
+    assert!(playback.active_stream_ticket.read().is_none());
+    drop(state);
+    fixture.ctx.engine.stop();
+    Ok(())
+}

@@ -11,6 +11,9 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 nekonetease-core = { path = "../nekonetease-core" }
 

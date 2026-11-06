@@ -70,7 +70,7 @@ impl Ingested {
 ///
 /// On the bulk path the stats triggers are dropped and recreated *inside* that transaction, so a
 /// crash never leaves them missing; the counts lag until [`queries::scan::commit_scan`] recalculates
-/// them.
+/// them. A persistent marker lets startup or a later unchanged scan settle that debt after a crash.
 pub async fn commit_scan_chunk(
     db: &DbPool,
     scanned_files: &[ScannedFile],
@@ -81,6 +81,7 @@ pub async fn commit_scan_chunk(
 ) -> Result<IngestResult, AppError> {
     let mut tx = db.write().begin().await?;
     if ingested.is_bulk() {
+        queries::stats::mark_stats_dirty(&mut tx).await?;
         queries::stats::disable_stats_triggers(&mut tx).await?;
     }
     let result = ingest_scanned_files(

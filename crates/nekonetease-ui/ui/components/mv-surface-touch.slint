@@ -1,0 +1,49 @@
+import { MvDetail } from "../globals/mv-detail.slint";
+import { MvPlayer } from "../globals/mv-player.slint";
+
+// Match Slint/winit's 500 ms double-click interval before committing a picture click.
+export component MvSurfaceTouch inherits TouchArea {
+    in property <bool> can-toggle: true;
+    callback activity();
+    callback toggle();
+    private property <bool> pending-click: false;
+    private property <string> watched-remote-id: MvDetail.remote-id;
+    private property <bool> watched-open: MvPlayer.open;
+    private property <bool> watched-fullscreen: MvPlayer.fullscreen;
+    changed watched-remote-id => { root.pending-click = false; }
+    changed watched-open => { root.pending-click = false; }
+    changed watched-fullscreen => { root.pending-click = false; }
+    changed can-toggle => { root.pending-click = false; }
+
+    mouse-cursor: pointer;
+    // `moved` only fires during a drag; pointer events also report unpressed motion.
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.move) { root.activity(); }
+    }
+    clicked => {
+        root.activity();
+        if (root.can-toggle) {
+            root.pending-click = true;
+            click-delay.restart();
+        }
+    }
+    double-clicked => {
+        root.pending-click = false;
+        root.activity();
+        if (MvPlayer.open) {
+            MvPlayer.set-fullscreen(!MvPlayer.fullscreen);
+        }
+    }
+    click-delay := Timer {
+        interval: 500ms;
+        // Slint recognizes the pair at the second press, but emits double-clicked on release.
+        // Holding that press beyond the deadline must not commit the pending single click.
+        running: root.pending-click && !root.pressed;
+        triggered => {
+            if (!root.pressed) {
+                root.pending-click = false;
+                if (root.can-toggle) { root.toggle(); }
+            }
+        }
+    }
+}

@@ -3114,6 +3114,10 @@ msgstr "Αφήστε την GPU να αποκωδικοποιεί μουσικά
 msgid "Loading video…"
 msgstr "Φόρτωση βίντεο…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Ένταση: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Μουσικά βίντεο"

@@ -312,6 +312,13 @@ export component CommentsView inherits Rectangle {
                     horizontal-stretch: 1;
                 }
 
+                Text {
+                    text: "\{Comments.replies.length} / \{max(Comments.replies-total, Comments.replies.length)}";
+                    color: Theme.subtext0;
+                    font-size: Theme.font-size-sm;
+                    vertical-alignment: center;
+                }
+
                 IconButton {
                     icon: "close";
                     tooltip-text: @tr("Close");
@@ -382,6 +389,17 @@ export component CommentsView inherits Rectangle {
                     action-clicked => {
                         Comments.open-replies(Comments.replies-parent-id);
                     }
+                }
+            }
+
+            if Comments.replies-has-more || (Comments.replies-error != "" && Comments.replies.length > 0): HorizontalLayout {
+                alignment: center;
+                padding: Theme.pad-sm;
+                PillButton {
+                    text: Comments.replies-loading ? @tr("Loading…")
+                        : Comments.replies-error != "" ? @tr("Retry") : @tr("More");
+                    enabled: !Comments.replies-loading;
+                    clicked => { Comments.load-more-replies(); }
                 }
             }
         }

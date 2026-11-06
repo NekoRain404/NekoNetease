@@ -44,6 +44,7 @@ pub(super) fn wire(ui: &AppWindow, state: &AppState, search_ui: &Arc<SearchUi>) 
                 su.state().last_query.lock().clear();
                 *su.state().cloud_search_offset.lock() = 0;
                 su.state().cloud_results.lock().take();
+                su.state().cloud_results_request.lock().take();
                 su.state().cloud_song_rows.lock().clear();
                 su.state().cloud_entity_rows.lock().clear();
                 su.state().cloud_favorite_overrides.lock().clear();
@@ -155,16 +156,19 @@ fn wire_request_page(ui: &AppWindow, state: &AppState, search_ui: &Arc<SearchUi>
         g.on_request_page(move |direction| {
             let Some(ui) = weak.upgrade() else { return };
             let g = ui.global::<Search>();
-            let current = *su.state().cloud_search_offset.lock();
-            let next = match direction {
-                -1 if g.get_has_previous_page() => current.saturating_sub(fetch::SEARCH_PAGE_SIZE),
-                1 if g.get_has_next_page() => current.saturating_add(fetch::SEARCH_PAGE_SIZE),
+            if g.get_loading() {
+                return;
+            }
+            match direction {
+                -1 if g.get_has_previous_page() => {}
+                1 if g.get_has_next_page() => {}
                 _ => return,
-            };
+            }
+            let next = su.state().adjacent_page_offset(direction);
             let kind = *su.state().cloud_search_kind.lock();
             let request = fetch::SearchRequest::new(kind, next);
             *su.state().cloud_search_offset.lock() = next;
-            let query = g.get_query().to_string();
+            let query = su.state().last_query.lock().clone();
             if query.trim().is_empty() {
                 return;
             }

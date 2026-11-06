@@ -128,9 +128,20 @@ impl CloudService {
         thread: CommentThread,
         parent_id: i64,
     ) -> AppResult<CommentPage> {
+        self.comment_replies_page(thread, parent_id, -1).await
+    }
+
+    /// Continue a reply floor with the exact server time cursor.
+    pub async fn comment_replies_page(
+        &self,
+        thread: CommentThread,
+        parent_id: i64,
+        time: i64,
+    ) -> AppResult<CommentPage> {
         validate_id(thread_label(thread), thread.id())?;
         validate_id("评论", parent_id)?;
-        self.public_request(self.client.comment_replies(thread, parent_id, COMMENT_PAGE_SIZE)).await
+        self.public_request(self.client.comment_replies(thread, parent_id, time, COMMENT_PAGE_SIZE))
+            .await
     }
 
     /// Posts a comment or reply under the signed-in account. The server may echo the stored

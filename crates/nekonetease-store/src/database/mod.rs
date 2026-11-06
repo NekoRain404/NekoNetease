@@ -275,6 +275,8 @@ pub async fn init_database(paths: &Paths) -> Result<DbPool, AppError> {
         return Err(e.into());
     }
 
+    queries::stats::recover_pending_stats(&write_pool).await?;
+
     // New writes route through `nekonetease_core::utils::canonicalize_path`, which never
     // produces the prefix for a `MAX_PATH`-fitting path; this brings existing
     // rows in line, so Browse's path-keyed `HashMap` matches `read_dir` output.
@@ -331,6 +333,7 @@ impl DbPool {
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
 
         sqlx::migrate!("../../migrations").run(&pool).await?;
+        queries::stats::recover_pending_stats(&pool).await?;
 
         Ok(DbPool { read: pool.clone(), write: pool })
     }

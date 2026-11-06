@@ -232,6 +232,35 @@ const STATS_TRIGGERS: [(&str, &str); 9] = [
     ("album_artists_stats_delete", CREATE_ALBUM_ARTISTS_STATS_DELETE),
 ];
 
+/// Record the statistics debt in the same transaction as a bulk scan chunk.
+pub(crate) async fn mark_stats_dirty(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<(), AppError> {
+    sqlx::query("UPDATE library_maintenance SET stats_dirty = 1 WHERE id = 1")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Read under the writer transaction so concurrent scan chunks cannot lose their debt.
+pub(crate) async fn stats_need_recalculation(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<bool, AppError> {
+    Ok(sqlx::query_scalar::<_, bool>("SELECT stats_dirty FROM library_maintenance WHERE id = 1")
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+/// Repair an interrupted bulk scan before startup exposes the database to readers.
+pub(crate) async fn recover_pending_stats(pool: &sqlx::SqlitePool) -> Result<(), AppError> {
+    let mut tx = pool.begin().await?;
+    if stats_need_recalculation(&mut tx).await? {
+        recalculate_all_stats(&mut tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Drop the stats-maintenance triggers so bulk inserts skip per-row overhead. Call
 /// [`enable_stats_triggers`] and [`recalculate_all_stats`] after the bulk operation completes.
 ///
@@ -297,6 +326,11 @@ pub(crate) async fn recalculate_all_stats(
     )
     .execute(&mut **tx)
     .await?;
+
+    // Clearing and rebuilding share a transaction: rollback preserves the recovery marker.
+    sqlx::query("UPDATE library_maintenance SET stats_dirty = 0 WHERE id = 1")
+        .execute(&mut **tx)
+        .await?;
 
     Ok(())
 }

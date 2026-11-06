@@ -73,7 +73,7 @@ fn avatar_requests_use_https_and_a_tile_sized_source() {
 
 const DEVICE_ID: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123";
 
-fn service_for_test() -> CloudService {
+pub(crate) fn service_for_test() -> CloudService {
     let http = reqwest::Client::new();
     let (status, _) =
         watch::channel(SessionStatus { remember_available: true, ..SessionStatus::default() });
@@ -84,9 +84,11 @@ fn service_for_test() -> CloudService {
         status,
         transition: Arc::new(Mutex::new(())),
         account_tasks: Arc::new(parking_lot::RwLock::new(CancellationToken::new())),
+        offline_account_id: Arc::new(parking_lot::RwLock::new(None)),
         guest_initialized: Arc::new(AtomicBool::new(false)),
         liked_ids_cache: Arc::new(parking_lot::RwLock::new(None)),
         liked_ids_revision: Arc::new(AtomicU64::new(0)),
+        playlist_cache_revision: Arc::new(AtomicU64::new(0)),
         recent_songs_cache: Arc::new(parking_lot::RwLock::new(None)),
         playlist_cache: Arc::new(parking_lot::Mutex::new(LruCache::new(PLAYLIST_CACHE_CAP))),
     }
@@ -358,7 +360,7 @@ fn a_playlist_cache_entry_is_scoped_to_account_generation_and_playlist() {
         ..SessionStatus::default()
     });
     let loaded = (Playlist { id: 500, ..Playlist::default() }, Arc::from([]));
-    service.store_playlist(42, 7, 500, &loaded);
+    service.store_playlist(42, 7, 500, 0, &loaded);
 
     assert!(service.cached_playlist(42, 7, 500).is_some());
     // Another account, another generation, or another playlist: all misses.
@@ -384,7 +386,7 @@ fn playlist_fixture(id: i64, name: String) -> (Playlist, Arc<[Song]>) {
 fn reopening_a_playlist_shares_its_song_storage() -> Result<(), &'static str> {
     let service = service_for_test();
     let loaded = playlist_fixture(500, "Cached song".to_owned());
-    service.store_playlist(42, 7, 500, &loaded);
+    service.store_playlist(42, 7, 500, 0, &loaded);
 
     let reopened = service.cached_playlist(42, 7, 500).ok_or("playlist not cached")?;
 
@@ -397,7 +399,7 @@ fn a_playlist_larger_than_the_byte_budget_is_not_retained() {
     let service = service_for_test();
     let loaded = playlist_fixture(500, "x".repeat(PLAYLIST_CACHE_BYTES));
 
-    service.store_playlist(42, 7, 500, &loaded);
+    service.store_playlist(42, 7, 500, 0, &loaded);
 
     assert!(service.cached_playlist(42, 7, 500).is_none());
 }
@@ -408,11 +410,11 @@ fn playlist_bytes_evict_the_least_recently_used_entry_before_the_count_cap() {
     let first = playlist_fixture(500, "a".repeat(3 * 1024 * 1024));
     let second = playlist_fixture(501, "b".repeat(3 * 1024 * 1024));
     let third = playlist_fixture(502, "c".repeat(3 * 1024 * 1024));
-    service.store_playlist(42, 7, 500, &first);
-    service.store_playlist(42, 7, 501, &second);
+    service.store_playlist(42, 7, 500, 0, &first);
+    service.store_playlist(42, 7, 501, 0, &second);
     assert!(service.cached_playlist(42, 7, 500).is_some());
 
-    service.store_playlist(42, 7, 502, &third);
+    service.store_playlist(42, 7, 502, 0, &third);
 
     assert!(service.cached_playlist(42, 7, 500).is_some());
     assert!(service.cached_playlist(42, 7, 501).is_none());
@@ -425,6 +427,7 @@ fn saved_session_round_trips_without_changing_cookie_pairs() -> Result<(), serde
         version: SESSION_VERSION,
         device_id: DEVICE_ID.into(),
         cookie: "MUSIC_U=session-value; __csrf=csrf-value".into(),
+        account_id: Some(42),
     };
     let encoded = serde_json::to_string(&session)?;
     let decoded = decode_session(&encoded);
@@ -433,10 +436,12 @@ fn saved_session_round_trips_without_changing_cookie_pairs() -> Result<(), serde
         version: 0,
         device_id: String::new(),
         cookie: String::new(),
+        account_id: None,
     });
     assert_eq!(decoded.version, SESSION_VERSION);
     assert_eq!(decoded.device_id, DEVICE_ID);
     assert_eq!(decoded.cookie, "MUSIC_U=session-value; __csrf=csrf-value");
+    assert_eq!(decoded.account_id, Some(42));
     Ok(())
 }
 
@@ -528,4 +533,31 @@ async fn an_empty_device_key_is_rejected_before_the_network() {
     let service = service_for_test();
 
     assert!(matches!(service.revoke_device("  ").await, Err(AppError::Validation(_))));
+}
+
+/// An account remembered locally while the remote session is unavailable.
+pub(crate) fn service_with_offline_account(account_id: i64) -> CloudService {
+    let service = service_for_test();
+    *service.offline_account_id.write() = Some(account_id);
+    service
+}
+
+#[tokio::test]
+async fn an_account_transition_clears_the_offline_cache_identity() {
+    let service = service_with_offline_account(42);
+    let previous = service.account_tasks_token();
+    assert_eq!(service.cache_account_id(), 42);
+    service.begin_transition().await;
+    assert_eq!(service.cache_account_id(), 0);
+    assert!(previous.is_cancelled());
+}
+
+#[test]
+fn older_stored_sessions_remain_readable_without_an_offline_identity()
+-> Result<(), serde_json::Error> {
+    let saved: StoredSession = serde_json::from_value(serde_json::json!({
+        "version": SESSION_VERSION, "device_id": DEVICE_ID, "cookie": "MUSIC_U=test"
+    }))?;
+    assert_eq!(saved.account_id, None);
+    Ok(())
 }

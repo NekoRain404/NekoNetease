@@ -110,6 +110,53 @@ fn page_request_keeps_kind_and_offset_snapshot() {
 }
 
 #[test]
+fn a_failed_next_page_does_not_advance_the_visible_page_cursor() {
+    let state = super::state::SearchUiState::new();
+    *state.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Songs, 0));
+    *state.cloud_search_offset.lock() = 30;
+
+    assert_eq!(state.adjacent_page_offset(1), 30);
+    assert_eq!(*state.cloud_search_offset.lock(), 30, "Retry still targets the failed page");
+}
+
+#[test]
+fn page_navigation_uses_the_last_successful_response_in_both_directions() {
+    let state = super::state::SearchUiState::new();
+    *state.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Albums, 60));
+    *state.cloud_search_offset.lock() = 30;
+
+    assert_eq!(state.adjacent_page_offset(-1), 30);
+    assert_eq!(state.adjacent_page_offset(1), 90);
+}
+
+#[test]
+fn only_the_same_query_and_kind_can_keep_the_visible_page_while_loading() {
+    let state = super::state::SearchUiState::new();
+    *state.last_query.lock() = "needle".into();
+    *state.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Albums, 30));
+
+    assert!(state.can_keep_results("needle", SearchKind::Albums));
+    assert!(!state.can_keep_results("other", SearchKind::Albums));
+    assert!(!state.can_keep_results("needle", SearchKind::Songs));
+}
+
+#[test]
+fn released_search_results_cannot_survive_a_later_loading_state() {
+    let ui = SearchUi::new();
+    *ui.inner.last_query.lock() = "needle".into();
+    *ui.inner.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Songs, 0));
+
+    ui.release_section_state();
+
+    assert!(!ui.inner.can_keep_results("needle", SearchKind::Songs));
+    assert_eq!(*ui.inner.cloud_results_request.lock(), None);
+}
+
+#[test]
 fn cloud_top_result_prefers_exact_album_then_artist() {
     let result = cloud_result();
     let top = super::fetch::compute_cloud_top_result(&result, "Search album");
@@ -480,4 +527,41 @@ fn the_empty_box_and_a_section_leave_invalidate_a_pending_suggestion() {
     assert!(SUGGEST_CALLBACKS_RS.contains("g.set_committed_query(term);"));
     assert!(SUGGEST_CALLBACKS_RS.contains("g.on_dismiss_suggestions(move || {"));
     assert!(SUGGEST_CALLBACKS_RS.contains("ui.global::<Search>().set_suggestions_pending(true);"));
+}
+
+#[test]
+fn a_failed_category_switch_cannot_resurrect_the_previous_song_cache() {
+    let state = super::state::SearchUiState::new();
+    *state.last_query.lock() = "needle".into();
+    *state.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Songs, 30));
+    let result = cloud_result();
+    state.cloud_song_rows.lock().push(super::fetch::to_cloud_song_row(&result.songs[0], false));
+    *state.cloud_results.lock() = Some(result);
+
+    assert!(!state.prepare_cloud_request("needle", SearchKind::Albums));
+    // No successful Albums response arrives. Sort/Show all has no stale Songs to repaint.
+    assert!(state.cloud_song_rows.lock().is_empty());
+    assert!(state.cloud_results.lock().is_none());
+    assert!(state.cloud_results_request.lock().is_none());
+    assert!(!state.prepare_cloud_request("needle", SearchKind::Songs));
+}
+
+#[test]
+fn a_new_query_clears_old_rows_but_same_category_paging_keeps_the_visible_page() {
+    let state = super::state::SearchUiState::new();
+    *state.last_query.lock() = "needle".into();
+    *state.cloud_results_request.lock() =
+        Some(super::fetch::SearchRequest::new(SearchKind::Songs, 30));
+    let result = cloud_result();
+    state.cloud_song_rows.lock().push(super::fetch::to_cloud_song_row(&result.songs[0], false));
+    *state.cloud_results.lock() = Some(result);
+
+    assert!(state.prepare_cloud_request("needle", SearchKind::Songs));
+    assert_eq!(state.cloud_song_rows.lock().len(), 1);
+    assert_eq!(state.adjacent_page_offset(1), 60);
+    assert!(!state.prepare_cloud_request("another", SearchKind::Songs));
+    assert!(state.cloud_song_rows.lock().is_empty());
+    assert!(state.cloud_results.lock().is_none());
+    assert!(!state.can_keep_results("another", SearchKind::Songs));
 }

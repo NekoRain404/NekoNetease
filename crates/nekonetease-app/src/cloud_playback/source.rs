@@ -29,6 +29,34 @@ impl ActiveStreamTicket {
 }
 
 impl CloudPlayback {
+    pub(super) async fn open_offline_track(
+        &self,
+        song_id: i64,
+        quality: Quality,
+        start: Duration,
+        account_id: i64,
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> AppResult<Option<(std::sync::Arc<TrackSummary>, BufferedAudioSource)>> {
+        let Some(data_dir) = self.artwork_dir.parent().map(Path::to_path_buf) else {
+            return Ok(None);
+        };
+        let task = tokio::task::spawn_blocking(move || {
+            let (path, summary) =
+                cloud_cache::offline::lookup(&data_dir, account_id, song_id, quality)?;
+            match open_cached_file(&path, start) {
+                Ok(source) => Some((std::sync::Arc::new(summary), source)),
+                Err(error) => {
+                    log::warn!("Offline cache entry is unusable: {}", describe(&error));
+                    None
+                }
+            }
+        });
+        tokio::select! {
+            () = cancellation.cancelled() => Err(AppError::network_msg("网易云播放请求已取消")),
+            result = task => result.map_err(|error| AppError::io("缓存解码任务失败", error)),
+        }
+    }
+
     pub(super) fn valid_stream_ticket(
         &self,
         song_id: i64,
@@ -127,7 +155,7 @@ impl CloudPlayback {
         start: Duration,
         cancellation: &tokio_util::sync::CancellationToken,
     ) -> AppResult<Option<BufferedAudioSource>> {
-        if ticket.ticket.trial {
+        if ticket.ticket.trial || ticket.ticket.restriction.is_some() {
             return Ok(None);
         }
         // `CloudPlayback` is handed the artwork directory rather than `Paths`; the data root is
@@ -139,7 +167,16 @@ impl CloudPlayback {
         let Some(entry) = cloud_cache::cached_stream_at(data_dir, song_id, tier) else {
             return Ok(None);
         };
-        let task = tokio::task::spawn_blocking(move || open_cached_file(&entry, start));
+        let expected_bytes = ticket.ticket.size;
+        let task = tokio::task::spawn_blocking(move || {
+            // A legacy file has no manifest. A decoder can accept a truncated MP3, so compare
+            // the authorized ticket length before allowing the local source to bypass HTTP.
+            let length = entry.metadata()?.len();
+            if length == 0 || expected_bytes.is_some_and(|expected| expected != length) {
+                return Err(AppError::Validation("缓存音频长度与完整播放凭据不符".into()));
+            }
+            open_cached_file(&entry, start)
+        });
         let result = tokio::select! {
             () = cancellation.cancelled() => {
                 return Err(AppError::network_msg("网易云播放请求已取消"));

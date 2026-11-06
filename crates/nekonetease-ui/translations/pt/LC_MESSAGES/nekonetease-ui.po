@@ -3111,6 +3111,10 @@ msgstr "Deixar a GPU descodificar videoclipes quando o sistema o suporta"
 msgid "Loading video…"
 msgstr "A carregar vídeo…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Volume: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Videoclipes"

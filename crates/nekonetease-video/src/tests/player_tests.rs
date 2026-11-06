@@ -43,6 +43,44 @@ fn shutdown_is_idempotent_and_commands_after_it_are_closed() {
 }
 
 #[test]
+#[expect(
+    clippy::used_underscore_binding,
+    reason = "inject delayed worker states through the sender retained for channel lifetime"
+)]
+fn playback_intent_survives_old_stop_states_and_rejects_late_active_states_after_close() {
+    let player = VideoPlayer::spawn();
+    assert!(!player.playback_requested());
+    if !player.available() {
+        assert!(player.open("file:///nonexistent/intent-test.mp4", 0.0).is_ok());
+        assert!(!player.playback_requested(), "unavailable players remain inert");
+        return;
+    }
+
+    assert!(player.open("file:///nonexistent/intent-test.mp4", 0.0).is_ok());
+    assert!(player.playback_requested());
+    player.stop();
+    assert!(!player.playback_requested(), "Close takes effect before Stop is processed");
+    player._state_tx.send_replace(VideoState::Playing);
+    assert!(!player.playback_requested(), "late Playing cannot undo Close");
+
+    assert!(player.open_from("file:///nonexistent/intent-test.mp4", 0.0, 1_000).is_ok());
+    player._state_tx.send_replace(VideoState::Idle);
+    assert!(player.playback_requested(), "an old Stop's Idle cannot retire the new Open");
+    player._state_tx.send_replace(VideoState::Loading);
+    assert!(player.playback_requested(), "the new Loading can restore its surface");
+    player._state_tx.send_replace(VideoState::Failed("old failure".into()));
+    assert!(player.playback_requested(), "old failures do not retire a newer Open either");
+
+    player.shutdown();
+    assert!(!player.playback_requested());
+    assert!(matches!(
+        player.open("file:///nonexistent/intent-test.mp4", 0.0),
+        Err(VideoError::Closed)
+    ));
+    assert!(!player.playback_requested(), "a failed command cannot leave an open intent");
+}
+
+#[test]
 fn an_unopenable_url_reaches_failed_without_a_display() -> Result<(), Box<dyn std::error::Error>> {
     let player = VideoPlayer::spawn();
     if !player.available() {

@@ -1,6 +1,7 @@
 //! Liked/recent snapshots and every playlist write the account surface exposes.
 
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -28,13 +29,14 @@ impl CloudService {
         validate_id("歌单", id)?;
         let (account, cancellation) = self.account_snapshot()?;
         let generation = self.status().generation;
+        let revision = self.playlist_cache_revision.load(Ordering::Acquire);
         if let Some(cached) = self.cached_playlist(account.id, generation, id) {
             return Ok(cached);
         }
         let (playlist, songs) =
             self.account_request_in_generation(self.client.playlist(id), cancellation).await?;
         let loaded = (playlist, songs.into());
-        self.store_playlist(account.id, generation, id, &loaded);
+        self.store_playlist(account.id, generation, id, revision, &loaded);
         Ok(loaded)
     }
 
@@ -66,11 +68,17 @@ impl CloudService {
         account_id: i64,
         generation: u64,
         playlist_id: i64,
+        revision: u64,
         loaded: &(Playlist, Arc<[Song]>),
     ) {
         let key = (account_id, generation, playlist_id);
         let bytes = playlist_bytes(&loaded.0, &loaded.1);
         let mut cache = self.playlist_cache.lock();
+        // The same lock serializes invalidation and this check with insertion. A write that
+        // completed while the HTTP request was in flight must never be undone by its response.
+        if self.playlist_cache_revision.load(Ordering::Acquire) != revision {
+            return;
+        }
         cache.pop(&key);
         if bytes > PLAYLIST_CACHE_BYTES {
             return;
@@ -89,6 +97,35 @@ impl CloudService {
                 bytes,
             },
         );
+    }
+
+    pub(super) async fn playlist_write(
+        &self,
+        ids: &[i64],
+        request: impl Future<Output = nekonetease_net::netease::Result<()>>,
+    ) -> AppResult<()> {
+        let (account, cancellation) = self.account_snapshot()?;
+        let generation = self.status().generation;
+        self.account_request_in_generation(request, cancellation).await?;
+        self.invalidate_playlists(account.id, generation, Some(ids));
+        Ok(())
+    }
+
+    fn invalidate_playlists(&self, account_id: i64, generation: u64, ids: Option<&[i64]>) {
+        let mut cache = self.playlist_cache.lock();
+        self.playlist_cache_revision.fetch_add(1, Ordering::AcqRel);
+        let keys: Vec<_> = cache
+            .iter()
+            .map(|(key, _)| *key)
+            .filter(|(account, epoch, id)| {
+                *account == account_id
+                    && *epoch == generation
+                    && ids.is_none_or(|ids| ids.contains(id))
+            })
+            .collect();
+        for key in keys {
+            cache.pop(&key);
+        }
     }
 
     pub async fn liked_ids(&self) -> AppResult<Vec<i64>> {
@@ -167,6 +204,9 @@ impl CloudService {
         let (account, cancellation) = self.account_snapshot()?;
         let generation = self.status().generation;
         self.account_request_in_generation(self.client.like(song_id, liked), cancellation).await?;
+        // The special liked playlist ID is not always loaded. Its tracks can appear in any cached
+        // detail, so drop this account's details instead of guessing which ID the server uses.
+        self.invalidate_playlists(account.id, generation, None);
         if self.status().generation == generation {
             self.liked_ids_revision.fetch_add(1, Ordering::AcqRel);
             if let Some((cached_account, cached_generation, ids)) =
@@ -194,48 +234,48 @@ impl CloudService {
             return Err(AppError::Validation("请选择要删除的歌单".to_owned()));
         }
         validate_ids("歌单", ids)?;
-        self.private_request(self.client.remove_playlists(ids)).await
+        self.playlist_write(ids, self.client.remove_playlists(ids)).await
     }
 
     pub async fn rename_playlist(&self, id: i64, name: &str) -> AppResult<()> {
         validate_id("歌单", id)?;
         let name = validate_playlist_name(name)?;
-        self.private_request(self.client.update_playlist_name(id, name)).await
+        self.playlist_write(&[id], self.client.update_playlist_name(id, name)).await
     }
 
     pub async fn update_playlist_description(&self, id: i64, desc: &str) -> AppResult<()> {
         validate_id("歌单", id)?;
         validate_playlist_description(desc)?;
-        self.private_request(self.client.update_playlist_desc(id, desc)).await
+        self.playlist_write(&[id], self.client.update_playlist_desc(id, desc)).await
     }
 
     pub async fn update_playlist_tags(&self, id: i64, tags: &[String]) -> AppResult<()> {
         validate_id("歌单", id)?;
         let tags = validate_playlist_tags(tags)?;
-        self.private_request(self.client.update_playlist_tags(id, &tags)).await
+        self.playlist_write(&[id], self.client.update_playlist_tags(id, &tags)).await
     }
 
     pub async fn add_playlist_tracks(&self, id: i64, track_ids: &[i64]) -> AppResult<()> {
         validate_id("歌单", id)?;
         validate_track_batch(track_ids)?;
-        self.private_request(self.client.add_playlist_tracks(id, track_ids)).await
+        self.playlist_write(&[id], self.client.add_playlist_tracks(id, track_ids)).await
     }
 
     pub async fn remove_playlist_tracks(&self, id: i64, track_ids: &[i64]) -> AppResult<()> {
         validate_id("歌单", id)?;
         validate_track_batch(track_ids)?;
-        self.private_request(self.client.remove_playlist_tracks(id, track_ids)).await
+        self.playlist_write(&[id], self.client.remove_playlist_tracks(id, track_ids)).await
     }
 
     pub async fn reorder_playlist_tracks(&self, id: i64, track_ids: &[i64]) -> AppResult<()> {
         validate_id("歌单", id)?;
         validate_track_batch(track_ids)?;
-        self.private_request(self.client.reorder_playlist_tracks(id, track_ids)).await
+        self.playlist_write(&[id], self.client.reorder_playlist_tracks(id, track_ids)).await
     }
 
     pub async fn unsubscribe_playlist(&self, id: i64) -> AppResult<()> {
         validate_id("歌单", id)?;
-        self.private_request(self.client.unsubscribe_playlist(id)).await
+        self.playlist_write(&[id], self.client.unsubscribe_playlist(id)).await
     }
 
     /// Upload a cover for one of the account's own playlists.
@@ -275,9 +315,7 @@ impl CloudService {
             cancellation,
         )
         .await?;
-        if self.status().generation == generation {
-            self.playlist_cache.lock().pop(&(account.id, generation, id));
-        }
+        self.invalidate_playlists(account.id, generation, Some(&[id]));
         Ok(())
     }
 }
@@ -325,3 +363,7 @@ fn cover_filename(path: &Path, extension: &str) -> String {
 #[cfg(test)]
 #[path = "../tests/playlist_cover_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/playlist_cache_tests.rs"]
+mod cache_tests;

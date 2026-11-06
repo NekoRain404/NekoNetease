@@ -221,6 +221,7 @@ pub(in crate::ui) fn open_mv(ui: &AppWindow, state: &AppState, remote_id: String
     if ui.global::<MvPlayer>().get_open() {
         ui.global::<MvPlayer>().invoke_close();
     }
+    ui.global::<MvPlayer>().set_error(SharedString::default());
     let request = MV_DETAIL_REQUEST.fetch_add(1, Ordering::Relaxed) + 1;
     let thread_request = MV_THREAD_REQUEST.fetch_add(1, Ordering::Relaxed) + 1;
     let similar_request = MV_SIMILAR_REQUEST.fetch_add(1, Ordering::Relaxed) + 1;

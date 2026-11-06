@@ -9,6 +9,7 @@ import { MvSimilarRail } from "mv-similar-rail.slint";
 import { IconButton } from "../../components/icon-button.slint";
 import { MetaChip } from "../../components/meta-chip.slint";
 import { MvQualityMenu } from "../../components/mv-quality-menu.slint";
+import { MvSurfaceTouch } from "../../components/mv-surface-touch.slint";
 import { MvVolume } from "../../components/mv-volume.slint";
 import { SliderTrack } from "../../components/slider-track.slint";
 import { ActionPill, PillButton } from "../../components/action-pill.slint";
@@ -21,10 +22,11 @@ export component MvDetailView inherits Rectangle {
 
     // The stage keeps its 16:9 shape inside whichever axis runs out first, so a tall window grows
     // it no wider than the panel and a narrow one leaves the comments their room.
-    private property <length> stage-h: min(
-        min(root.height * 0.36, (root.width - 2 * Theme.pad-lg) * 9 / 16),
-        460px,
-    );
+    private property <length> stage-h: max(0px, min(
+        min(min(root.height * 0.46, max(root.height - 420px, root.height * 0.3)),
+            (root.width - 2 * Theme.pad-lg) * 9 / 16),
+        520px,
+    ));
     private property <length> stage-w: root.stage-h * 16 / 9;
 
     // While a stream is loaded the controls fade back to the picture. Only playing fades them: a
@@ -33,8 +35,19 @@ export component MvDetailView inherits Rectangle {
     private property <int> idle-ticks: 10;
     // The quality menu is a `PopupWindow`, so the pointer leaves the trigger while choosing.
     private property <bool> menu-open: PopupHighlight.id == "mv-page-quality";
+    private property <bool> watched-fullscreen: MvPlayer.fullscreen;
+    changed watched-fullscreen => { root.wake(); }
+    private property <string> watched-remote-id: MvDetail.remote-id;
+    changed watched-remote-id => { root.wake(); }
+    private property <string> watched-error: MvPlayer.error;
+    changed watched-error => { root.wake(); }
+    changed menu-open => { if (root.menu-open) { root.wake(); } }
     // A pick restarts the stream with the pointer still on the menu, so the pick itself is what
     // keeps the bar up rather than movement over the stage.
+    private property <bool> watched-playing: MvPlayer.playing;
+    changed watched-playing => { root.wake(); }
+    private property <int> watched-activity: MvPlayer.activity-tick;
+    changed watched-activity => { root.wake(); }
     private property <int> watched-quality: MvPlayer.quality;
     changed watched-quality => { root.wake(); }
     private property <bool> chrome-hovered: play-btn.has-hover || fullscreen-btn.has-hover
@@ -47,7 +60,8 @@ export component MvDetailView inherits Rectangle {
 
     Timer {
         interval: 250ms;
-        running: root.chrome-visible && MvPlayer.playing && !root.chrome-hovered
+        running: root.chrome-visible && MvPlayer.playing && !MvPlayer.loading
+            && !MvPlayer.quality-loading && !root.chrome-hovered
             && !root.menu-open && !timeline.pressed;
         triggered => {
             if (root.idle-ticks > 0) {
@@ -129,11 +143,12 @@ export component MvDetailView inherits Rectangle {
 
                 // The picture itself is the play control before a stream exists, and pause/resume
                 // once one does. Clicks on the bar and the glyph are later siblings.
-                TouchArea {
+                MvSurfaceTouch {
                     width: 100%;
                     height: 100%;
-                    moved => { root.wake(); }
-                    clicked => {
+                    can-toggle: !MvDetail.resolving && !MvPlayer.loading;
+                    activity => { root.wake(); }
+                    toggle => {
                         root.wake();
                         if MvPlayer.open {
                             MvPlayer.toggle-play();
@@ -146,16 +161,17 @@ export component MvDetailView inherits Rectangle {
                 // Above the picture's own press so the retry can be hit; the texts around it
                 // take no clicks, which is what keeps the stage itself clickable either side.
                 if MvPlayer.error != "": VerticalLayout {
+                    height: max(0px, parent.height - 56px);
                     alignment: center;
-                    spacing: Theme.pad-md;
+                    spacing: Theme.pad-sm;
 
-                    Text {
+                    if root.stage-h >= 140px: Text {
                         text: @tr("This video could not be played");
                         color: Theme.text;
                         font-size: Theme.font-size-lg;
                         horizontal-alignment: center;
                     }
-                    Text {
+                    if root.stage-h >= 210px: Text {
                         text: MvPlayer.error;
                         color: Theme.overlay1;
                         font-size: Theme.font-size-sm;
@@ -193,13 +209,13 @@ export component MvDetailView inherits Rectangle {
                             filled: MvPlayer.playing;
                             diameter: 34px;
                             icon-size: 22px;
-                            button-enabled: MvPlayer.open || !MvDetail.resolving;
+                            button-enabled: root.chrome-visible && !MvDetail.resolving && !MvPlayer.loading;
                             tooltip-text: MvPlayer.playing ? @tr("Pause") : @tr("Play");
                             clicked => {
                                 root.wake();
                                 if MvPlayer.open {
                                     MvPlayer.toggle-play();
-                                } else if (!MvDetail.resolving && MvPlayer.error == "") {
+                                } else if (!MvDetail.resolving) {
                                     MvDetail.play();
                                 }
                             }
@@ -219,7 +235,7 @@ export component MvDetailView inherits Rectangle {
 
                         timeline := SliderTrack {
                             horizontal-stretch: 1;
-                            min-width: 160px;
+                            min-width: 48px;
                             height: 24px;
                             value: root.progress();
                             is-disabled: !root.chrome-visible || MvPlayer.duration-ms <= 0;
@@ -235,7 +251,7 @@ export component MvDetailView inherits Rectangle {
                             }
                         }
 
-                        Text {
+                        if root.stage-w >= 420px: Text {
                             text: Theme.format-duration(MvPlayer.duration-ms);
                             color: Theme.subtext0;
                             font-size: Theme.font-size-sm;
@@ -254,10 +270,12 @@ export component MvDetailView inherits Rectangle {
 
                         quality-menu := MvQualityMenu {
                             menu-id: "mv-page-quality";
-                            tooltip-text: "";
+                            enabled: root.chrome-visible && !MvDetail.resolving && !MvPlayer.loading;
+                            tooltip-text: MvPlayer.quality-loading ? @tr("Loading…") : "\{MvPlayer.quality}p";
                         }
 
                         fullscreen-btn := IconButton {
+                            button-enabled: root.chrome-visible && MvPlayer.open;
                             icon: MvPlayer.fullscreen ? "minimize" : "crop_square";
                             diameter: 32px;
                             icon-size: 18px;
@@ -278,7 +296,9 @@ export component MvDetailView inherits Rectangle {
                     width: 100%;
                     height: 100%;
                     enabled: !root.chrome-visible;
-                    moved => { root.wake(); }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.move) { root.wake(); }
+                    }
                     clicked => { root.wake(); }
                 }
 
@@ -286,6 +306,8 @@ export component MvDetailView inherits Rectangle {
                 // the video is the glyph under the pointer.
                 if (!MvPlayer.playing && MvPlayer.error == "" && !MvDetail.resolving
                     && !(MvPlayer.open && MvPlayer.loading)): IconButton {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
                     icon: "play_arrow";
                     diameter: 64px;
                     icon-size: 40px;

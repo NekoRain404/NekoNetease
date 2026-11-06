@@ -1,12 +1,11 @@
 use std::future::Future;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nekonetease_core::entities::cloud::Quality;
 use nekonetease_core::entities::track::{StreamInfo, TrackSummary};
-use nekonetease_core::error::{AppError, AppResult, describe};
+use nekonetease_core::error::{AppError, AppResult};
 use nekonetease_core::utils::toast::{self, ToastKind};
 use nekonetease_engine::player::engine::state::{lock_state, with_state_emit};
 use nekonetease_engine::player::engine::types::PlaybackStatus;
@@ -16,7 +15,6 @@ use super::queue::QueueUpdate;
 use super::refusal::{ResolveFailure, kind_for, refine_refusal, refusal_error};
 use super::source::{ActiveStreamTicket, download_cover, track_summary};
 use super::{CloudPlayback, CloudPlaybackResult};
-use crate::library::cloud_cache;
 
 pub(super) struct ReservedPlayback {
     pub(super) song_id: i64,
@@ -273,6 +271,10 @@ impl CloudPlayback {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keep source resolution, guarded deck handoff and state publication in one ordered flow"
+    )]
     pub(super) async fn play_reserved_with_ticket(
         &self,
         request: ReservedPlayback,
@@ -290,38 +292,53 @@ impl CloudPlayback {
             report_refusal,
         } = request;
         let cancellation = self.cloud.account_tasks_token();
-        let resolved = match self.resolve_playback_track(song_id, quality, cached_ticket).await {
-            Ok(resolved) => resolved,
-            Err(ResolveFailure::Refused { restriction, detail }) => {
-                if report_refusal {
-                    toast::notify(kind_for(restriction), detail);
-                }
-                return Err(refusal_error(restriction));
-            }
-            Err(ResolveFailure::Failed(error)) => return Err(error),
-        };
-        let ResolvedCloudTrack { active_ticket, summary, cover_url, used_cached_ticket } = resolved;
-        if cancellation.is_cancelled() {
-            return Err(AppError::network_msg("网易云播放请求已取消"));
-        }
-        let should_fetch_cover = summary.artwork_path.is_none() && cover_url.is_some();
-
-        let track_title = summary.title.clone();
+        let account_id = self.cloud.cache_account_id();
         let start = start_position.unwrap_or(Duration::ZERO);
-        let (active_ticket, source, from_cache) = self
-            .open_source_with_expired_ticket_retry(
-                song_id,
-                quality,
-                start,
-                &cancellation,
-                active_ticket,
-                used_cached_ticket,
-            )
-            .await?;
-        let served_level = served_quality(&active_ticket.ticket.level);
-        let trial = active_ticket.ticket.trial;
-        let restriction = active_ticket.ticket.restriction;
-        if cancellation.is_cancelled() {
+        // Resolve a complete, account-scoped disk entry before any API call. Its metadata carries
+        // the summary and served format, so an unavailable account/CDN endpoint cannot block it.
+        let offline =
+            self.open_offline_track(song_id, quality, start, account_id, &cancellation).await?;
+        let (summary, cover_url, active_ticket, source, _from_cache) =
+            if let Some((summary, source)) = offline {
+                (summary, None, None, source, true)
+            } else {
+                let resolved =
+                    match self.resolve_playback_track(song_id, quality, cached_ticket).await {
+                        Ok(resolved) => resolved,
+                        Err(ResolveFailure::Refused { restriction, detail }) => {
+                            if report_refusal {
+                                toast::notify(kind_for(restriction), detail);
+                            }
+                            return Err(refusal_error(restriction));
+                        }
+                        Err(ResolveFailure::Failed(error)) => return Err(error),
+                    };
+                let ResolvedCloudTrack { active_ticket, summary, cover_url, used_cached_ticket } =
+                    resolved;
+                if cancellation.is_cancelled() {
+                    return Err(AppError::network_msg("网易云播放请求已取消"));
+                }
+                let (active_ticket, source, from_cache) = self
+                    .open_source_with_expired_ticket_retry(
+                        song_id,
+                        quality,
+                        start,
+                        &cancellation,
+                        active_ticket,
+                        used_cached_ticket,
+                    )
+                    .await?;
+                (summary, cover_url, Some(active_ticket), source, from_cache)
+            };
+        let should_fetch_cover = summary.artwork_path.is_none() && cover_url.is_some();
+        let track_title = summary.title.clone();
+        let served_level = active_ticket
+            .as_ref()
+            .and_then(|active| served_quality(&active.ticket.level))
+            .or_else(|| summary.stream.as_ref().map(|stream| stream.level));
+        let trial = active_ticket.as_ref().is_some_and(|active| active.ticket.trial);
+        let restriction = active_ticket.as_ref().and_then(|active| active.ticket.restriction);
+        if cancellation.is_cancelled() || self.cloud.cache_account_id() != account_id {
             return Err(AppError::network_msg("网易云播放请求已取消"));
         }
 
@@ -329,6 +346,9 @@ impl CloudPlayback {
         // transport actions. Otherwise the audio can start while the player bar still has no
         // current track, or an older network request can publish after a newer local selection.
         let _exec = self.player_state.lock_exec();
+        if cancellation.is_cancelled() || self.cloud.cache_account_id() != account_id {
+            return Err(AppError::network_msg("网易云播放请求已取消"));
+        }
         let started = self.engine.play_prepared_source(
             generation,
             source,
@@ -341,25 +361,25 @@ impl CloudPlayback {
             if keep_paused {
                 self.engine.pause();
             }
-            // What the endpoint served, carried on the summary so the Now Playing chip row can
-            // state the stream's own format. The ticket has to be read before it is stored.
-            let stream = served_level.map(|level| StreamInfo {
-                format: active_ticket.ticket.format.clone(),
-                level,
-                size_bytes: active_ticket.ticket.size,
+            let stream = active_ticket.as_ref().and_then(|active| {
+                served_level.map(|level| StreamInfo {
+                    format: active.ticket.format.clone(),
+                    level,
+                    size_bytes: active.ticket.size,
+                })
             });
-            // The ticket moves into the active slot on the next line; a stream that reached the
-            // deck on a miss is worth keeping, a trial or a hit is not.
-            self.cache_missed_stream(&active_ticket, from_cache);
-            *self.active_stream_ticket.write() = Some(active_ticket);
-            let duration_ms = u64::try_from(summary.duration_ms.max(0)).unwrap_or(0);
-            let position_ms = u64::try_from(start.as_millis()).unwrap_or(u64::MAX);
             let summary = match stream {
                 Some(stream) => {
                     Arc::new(TrackSummary { stream: Some(stream), ..(*summary).clone() })
                 }
                 None => summary,
             };
+            if let Some(active) = active_ticket.as_ref() {
+                self.cache_missed_stream(active, &summary, account_id, cancellation.clone());
+            }
+            *self.active_stream_ticket.write() = active_ticket;
+            let duration_ms = u64::try_from(summary.duration_ms.max(0)).unwrap_or(0);
+            let position_ms = u64::try_from(start.as_millis()).unwrap_or(u64::MAX);
             with_state_emit(&self.player_state, &self.sinks, |state| {
                 self.decoder_generation.fetch_add(1, Ordering::AcqRel);
                 if start_position.is_none() {
@@ -437,21 +457,23 @@ impl CloudPlayback {
     /// Copies a missed stream into the offline cache once the deck has it, detached like the
     /// cover fetch so a second download never delays the deck. A hit or a trial has nothing to
     /// copy, and the cache declining an oversized body is not a playback failure.
-    fn cache_missed_stream(&self, active_ticket: &ActiveStreamTicket, from_cache: bool) {
-        if from_cache || active_ticket.ticket.trial {
+    fn cache_missed_stream(
+        &self,
+        active_ticket: &ActiveStreamTicket,
+        summary: &TrackSummary,
+        account_id: i64,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) {
+        let Some(data_dir) = self.artwork_dir.parent() else { return };
+        if summary.stream.is_none() {
             return;
         }
-        let Some(data_dir) = self.artwork_dir.parent().map(Path::to_path_buf) else {
-            return;
-        };
-        let quality = served_quality(&active_ticket.ticket.level).unwrap_or(active_ticket.quality);
-        let ticket = active_ticket.ticket.clone();
-        tokio::spawn(async move {
-            match cloud_cache::cache_stream_at(&data_dir, &ticket, quality).await {
-                Ok(None) => {}
-                Ok(Some(path)) => log::debug!("Cloud stream cached at {}", path.display()),
-                Err(error) => log::warn!("Cloud stream cache failed: {}", describe(&error)),
-            }
-        });
+        self.cache_downloads.schedule(
+            data_dir.to_path_buf(),
+            account_id,
+            active_ticket.ticket.clone(),
+            summary.clone(),
+            cancellation,
+        );
     }
 }

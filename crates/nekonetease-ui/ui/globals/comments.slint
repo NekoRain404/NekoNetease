@@ -16,6 +16,8 @@ export struct CommentRow {
     // Already formatted by Rust: a NetEase timestamp does not survive a 32-bit integer.
     display-time: string,
     liked: bool,
+    // Optimistic operations reject rollbacks from an older click.
+    like-revision: int,
     liked-count: int,
     reply-count: int,
     // The comment this one answers, empty for a top-level row.
@@ -71,6 +73,10 @@ export global Comments {
     in-out property <bool> replies-loading: false;
     in-out property <string> replies-error;
     in-out property <string> replies-parent-id;
+    in-out property <bool> replies-has-more: false;
+    in-out property <int> replies-total: 0;
+    // Exact 64-bit server cursor, beyond Slint int range.
+    in-out property <string> replies-cursor;
 
     callback close();
     callback reload();
@@ -81,6 +87,7 @@ export global Comments {
     callback delete-comment(string);
     callback open-replies(string);
     callback close-replies();
+    callback load-more-replies();
     callback toggle-reply-like(int, string, bool);
     callback set-reply-target(string, string);
     callback cancel-reply();

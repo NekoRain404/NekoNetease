@@ -187,11 +187,6 @@ async fn scan_one(
     else {
         return Ok(ScanOutcome::Stopped { rewrote_existing: false });
     };
-    if walk.files.is_empty() {
-        finish::after_completed(state, folder.id).await?;
-        return Ok(ScanOutcome::Completed { inserted: 0 });
-    }
-
     let skipped = walk.files.len() - to_scan.len();
     if skipped > 0 {
         log::info!(

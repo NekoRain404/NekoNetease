@@ -37,6 +37,7 @@ pub(crate) async fn load_playlist_comments(
         move |ui: AppWindow| {
             if cloud.status().generation != account_generation
                 || playlists_ui.detail_request.load(Ordering::Acquire) != request
+                || playlists_ui.detail_playlist_id() != playlist_id
             {
                 return;
             }
@@ -60,6 +61,7 @@ pub(crate) async fn load_playlist_comments(
         move |ui: AppWindow| {
             if cloud.status().generation != account_generation
                 || playlists_ui.detail_request.load(Ordering::Acquire) != request
+                || playlists_ui.detail_playlist_id() != playlist_id
             {
                 return;
             }

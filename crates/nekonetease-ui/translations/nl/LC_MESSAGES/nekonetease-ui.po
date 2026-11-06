@@ -3111,6 +3111,10 @@ msgstr "Laat de GPU muziekvideo's decoderen wanneer het systeem dit ondersteunt"
 msgid "Loading video…"
 msgstr "Video laden…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Volume: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Muziekvideo's"

@@ -17,9 +17,10 @@ use crate::ui::shell::notifications::{Completion, NotificationsUi};
 use crate::ui::util::{len_as_i32, opt_shared, parse_cloud_id};
 use nekonetease_app::library;
 use nekonetease_app::state::AppState;
-use nekonetease_core::entities::cloud::{MusicLibraryCategory, Playlist as CloudPlaylist};
+use nekonetease_core::entities::cloud::Playlist as CloudPlaylist;
 use nekonetease_core::entities::playlist::PlaylistStats;
 use nekonetease_core::error::describe;
+use nekonetease_core::utils::toast::{self, ToastKind};
 use nekonetease_ui::{
     AppWindow, Dialog, PlaylistPickRow as UiPlaylistPickRow, Playlists, Settings,
 };
@@ -83,7 +84,7 @@ fn wire_request_add_to_playlist(ui: &AppWindow, state: &AppState) {
 }
 
 /// The cloud row's "Add to Playlist" entry. Only the account's own (Created) playlists can take a
-/// write, and one 30-row page is the owned set for a normal account.
+/// write. Read every raw server page before opening the picker.
 fn wire_request_add_cloud_tracks(ui: &AppWindow, state: &AppState) {
     let s = state.clone();
     let weak = ui.as_weak();
@@ -96,18 +97,24 @@ fn wire_request_add_cloud_tracks(ui: &AppWindow, state: &AppState) {
         let s = s.clone();
         let weak = weak.clone();
         s.runtime.clone().spawn(async move {
-            let (playlists, _more) =
-                match s.cloud.library_playlists_page(MusicLibraryCategory::Created, 0).await {
-                    Ok(page) => page,
-                    Err(e) => {
-                        log::warn!("playlists::request_add_cloud_tracks: {}", describe(&e));
-                        return;
-                    }
-                };
+            let generation = s.cloud.status().generation;
+            let playlists = match s.cloud.all_created_playlists().await {
+                Ok(page) => page,
+                Err(e) => {
+                    let detail = describe(&e);
+                    log::warn!("playlists::request_add_cloud_tracks: {detail}");
+                    let _ = weak.upgrade_in_event_loop(move |ui| {
+                        if claim.holds(&ui) && s.cloud.status().generation == generation {
+                            toast::notify(ToastKind::OperationFailed, detail);
+                        }
+                    });
+                    return;
+                }
+            };
             let rows = cloud_pick_rows(playlists);
             let count = len_as_i32(song_ids.len());
             let _ = weak.upgrade_in_event_loop(move |ui| {
-                if !claim.holds(&ui) {
+                if !claim.holds(&ui) || s.cloud.status().generation != generation {
                     return;
                 }
                 let dlg = ui.global::<Dialog>();

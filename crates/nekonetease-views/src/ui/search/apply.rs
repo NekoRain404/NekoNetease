@@ -132,7 +132,12 @@ pub fn clear_results_on_ui(search_ui: &Arc<SearchUi>, weak: &Weak<AppWindow>) {
     });
 }
 
-pub fn set_loading_on_ui(search_ui: &Arc<SearchUi>, token: u64, weak: &Weak<AppWindow>, on: bool) {
+pub fn set_loading_on_ui(
+    search_ui: &Arc<SearchUi>,
+    token: u64,
+    weak: &Weak<AppWindow>,
+    keep_results: bool,
+) {
     let search_ui = search_ui.clone();
     let weak = weak.clone();
     let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -140,9 +145,9 @@ pub fn set_loading_on_ui(search_ui: &Arc<SearchUi>, token: u64, weak: &Weak<AppW
             return;
         }
         let g = ui.global::<Search>();
-        g.set_loading(on);
-        if on {
-            g.set_search_error(SharedString::default());
+        g.set_loading(true);
+        g.set_search_error(SharedString::default());
+        if !keep_results {
             set_tracks(&g, Vec::new());
             g.set_entity_results(ModelRc::from(Rc::new(VecModel::default())));
             g.set_tracks_total(0);

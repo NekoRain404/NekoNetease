@@ -229,6 +229,7 @@ where
         let header = to_slint_playlist_row(&detail);
         g.set_playlist(header);
         g.set_cloud_collection(true);
+        g.set_cloud_subscribe_busy(false);
         g.set_cloud_owned(owned);
         g.set_cloud_subscribed(subscribed);
         g.set_cloud_tags(tags.into());
@@ -329,6 +330,7 @@ fn seat_pending_header(
         g.set_cover(playlists_ui.pending_cover(stats.thumbnail_path.as_deref()));
         g.set_playlist(to_slint_playlist_row(&stats));
         g.set_cloud_collection(true);
+        g.set_cloud_subscribe_busy(false);
         // Fresh-open semantics, same as the filled-in hop: no needle from the previous detail.
         g.set_filter(SharedString::default());
         g.set_loading(true);
@@ -390,6 +392,7 @@ pub async fn refresh_detail(
     playlist_id: i64,
 ) -> AppResult<()> {
     let account_generation = state.cloud.status().generation;
+    let request = playlists_ui.detail_request.load(Ordering::Acquire);
     let (detail, mut tracks, owned, subscribed, tags) =
         match fetch_playlist_detail(state, playlists_ui, playlist_id).await {
             Ok(loaded) => loaded,
@@ -420,7 +423,9 @@ pub async fn refresh_detail(
     let playlists_ui = playlists_ui.clone();
     let cloud = state.cloud.clone();
     let _ = weak.upgrade_in_event_loop(move |ui| {
-        if cloud.status().generation != account_generation {
+        if cloud.status().generation != account_generation
+            || playlists_ui.detail_request.load(Ordering::Acquire) != request
+        {
             return;
         }
         let g = ui.global::<PlaylistDetail>();
@@ -452,7 +457,6 @@ pub async fn refresh_detail(
     });
     // A refresh keeps the comments the band already shows until the new list lands, so the
     // section doesn't blink on every library change.
-    let request = comments_ui.detail_request.load(Ordering::Acquire);
     let runtime = comments_state.runtime.clone();
     runtime.spawn(async move {
         load_playlist_comments(

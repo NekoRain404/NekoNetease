@@ -3111,6 +3111,10 @@ msgstr "Laisser le GPU décoder les clips vidéo lorsque le système le permet"
 msgid "Loading video…"
 msgstr "Chargement de la vidéo…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Volume : {} %"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Clips"

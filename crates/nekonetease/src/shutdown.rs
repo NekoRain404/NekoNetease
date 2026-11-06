@@ -26,7 +26,7 @@ pub fn save_state_on_exit(app: &AppWindow, state: &AppState, runtime: &tokio::ru
 
     let (track_data, persistable, volume, is_muted) = {
         let s = lock_state(&state.player_state);
-        let td = s.current_track().map(|t| (t.id, s.position_ms));
+        let td = s.local_position();
         (td, s.to_persisted(), s.volume, s.is_muted)
     };
 
@@ -94,6 +94,8 @@ pub fn save_state_on_exit(app: &AppWindow, state: &AppState, runtime: &tokio::ru
 /// exit — persisted state was already written by `save_state_on_exit`.
 pub fn flush_tasks_and_db(runtime: &tokio::runtime::Runtime, state: AppState) -> bool {
     state.shutdown_token.cancel();
+    state.mv_cache_downloads.cancel();
+    state.cloud.account_tasks_token().cancel();
     state.task_tracker.close();
 
     let tracker = state.task_tracker.clone();

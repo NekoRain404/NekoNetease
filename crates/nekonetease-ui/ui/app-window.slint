@@ -294,6 +294,25 @@ export component AppWindow inherits Window {
         shortcut-scope.grab-focus();
     }
 
+    // Detail navigation can destroy a focused comment composer. Fullscreen leaves the composer
+    // mounted underneath, so it must explicitly yield the keyboard to video shortcuts as well.
+    property <bool> watched-mv-detail-open: MvDetail.open;
+    changed watched-mv-detail-open => {
+        shortcut-scope.grab-focus();
+    }
+    property <string> watched-mv-detail-id: MvDetail.remote-id;
+    changed watched-mv-detail-id => {
+        shortcut-scope.grab-focus();
+    }
+    property <bool> watched-mv-overlay-up:
+        MvPlayer.open && (MvPlayer.fullscreen || !MvDetail.open
+            || Nav.now-playing-open || mini-switch.render-active);
+    changed watched-mv-overlay-up => {
+        if (self.watched-mv-overlay-up && !Dialog.open && !Onboarding.open) {
+            shortcut-scope.grab-focus();
+        }
+    }
+
     // The miniplayer swap unmounts the whole full-UI branch — composite views and focused filters
     // with it — without a nav-index change, so the resets above miss it too.
     property <bool> watched-mini-render: mini-switch.render-active;
@@ -801,7 +820,8 @@ export component AppWindow inherits Window {
         // whole of what the user asked for. On the MV page the stage is inline unless the viewer
         // asked for fullscreen, so the page keeps its facts and thread around the picture. Below
         // `DialogOverlay` and the toasts, so a failure a dialog has to announce still paints above it.
-        if MvPlayer.open && (MvPlayer.fullscreen || !MvDetail.open): MvPlayerOverlay {
+        // Now Playing and the mini branch unmount the inline stage while its detail stays open.
+        if root.watched-mv-overlay-up: MvPlayerOverlay {
             width: 100%;
             height: 100%;
         }

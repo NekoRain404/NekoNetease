@@ -508,7 +508,9 @@ fn cloud_playlist_track_edits_use_remote_ids_and_refresh_the_detail() {
     );
 
     let picker = code_tokens(ADD_PICKER_CALLBACKS);
-    assert!(picker.contains("library_playlists_page(MusicLibraryCategory::Created, 0)"));
+    // The cloud picker must include owned targets beyond the first raw server page.
+    // The collector's pagination and failure behavior have executable net-layer tests.
+    assert!(picker.contains("s.cloud.all_created_playlists().await"));
     assert!(picker.contains("remote_id: SharedString::from(playlist.id.to_string())"));
     assert!(picker.contains("dlg.set_pending_remote_ids("));
     assert!(picker.contains("state.cloud.add_playlist_tracks(*pid, track_ids)"));

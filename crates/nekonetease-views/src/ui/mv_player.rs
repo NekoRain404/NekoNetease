@@ -18,7 +18,7 @@ use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use nekonetease_app::state::AppState;
 use nekonetease_core::error::AppError;
 use nekonetease_core::utils::toast::{self, ToastKind};
-use nekonetease_ui::{AppWindow, MvPlayer};
+use nekonetease_ui::{AppWindow, MvDetail, MvPlayer};
 use nekonetease_video::{VideoFrame, VideoPlayer, VideoState};
 
 /// Wire the overlay's two controls and its three subscriptions.
@@ -36,15 +36,21 @@ fn install_callbacks(app: &AppWindow, state: &AppState) {
     let global = app.global::<MvPlayer>();
 
     let video = Arc::clone(&state.video);
+    let downloads = state.mv_cache_downloads.clone();
     let weak = app.as_weak();
     global.on_close(move || {
+        super::callbacks::retire_playback_requests();
+        downloads.cancel();
         video.stop();
         // The worker publishes `Idle` a moment later; closing the surface on the press keeps
         // the overlay from lingering over a stopped player when the thread is busy.
         if let Some(ui) = weak.upgrade() {
+            ui.global::<MvDetail>().set_resolving(false);
             let g = ui.global::<MvPlayer>();
             leave_fullscreen(&ui, &g);
             g.set_open(false);
+            g.set_loading(false);
+            g.set_quality_loading(false);
         }
     });
 
@@ -148,8 +154,10 @@ fn install_frame_loop(app: &AppWindow, state: &AppState) -> Result<(), AppError>
     let mut frames = state.video.frames();
     slint::spawn_local(async_compat::Compat::new(async move {
         loop {
-            let frame = frames.borrow_and_update().clone();
-            publish_frame(&weak, frame.as_deref());
+            {
+                let frame = frames.borrow_and_update().clone();
+                publish_frame(&weak, frame.as_deref());
+            } // Release the render buffer before waiting for its replacement.
             if frames.changed().await.is_err() {
                 break;
             }
@@ -181,8 +189,8 @@ fn install_progress_loop(app: &AppWindow, state: &AppState) -> Result<(), AppErr
 
 /// Mirror one engine state onto the overlay.
 ///
-/// `Failed` closes the surface rather than keeping a dead player on screen; the reason goes to the
-/// toast stack, which is the surface that already reports a track that would not open.
+/// Terminal states release the fullscreen surface; a failure remains on the detail page so its
+/// retry action has a reason to display as well as the transient toast.
 fn apply_state(
     weak: &slint::Weak<AppWindow>,
     video: &nekonetease_video::VideoPlayer,
@@ -190,10 +198,19 @@ fn apply_state(
 ) {
     let Some(ui) = weak.upgrade() else { return };
     let g = ui.global::<MvPlayer>();
+    // Stop clears caller intent before its command reaches mpv, so a delayed active state
+    // cannot undo Close. Unlike the surface's open flag, this intent survives an old Idle:
+    // if a new Open was requested, its later Loading/Playing must still restore the surface.
+    if !video.playback_requested()
+        && matches!(state, VideoState::Loading | VideoState::Playing | VideoState::Paused)
+    {
+        return;
+    }
     match state {
         VideoState::Idle => {
             leave_fullscreen(&ui, &g);
             g.set_open(false);
+            g.set_quality_loading(false);
             g.set_loading(false);
             g.set_playing(false);
             g.set_error(slint::SharedString::default());
@@ -208,11 +225,16 @@ fn apply_state(
             g.set_error(slint::SharedString::default());
         }
         VideoState::Playing => {
+            // `watch` may coalesce Loading, so success must clear a previous failure itself.
+            g.set_error(slint::SharedString::default());
+            g.set_title(video.title().into());
             g.set_open(true);
             g.set_loading(false);
             g.set_playing(true);
         }
         VideoState::Paused => {
+            g.set_error(slint::SharedString::default());
+            g.set_title(video.title().into());
             g.set_open(true);
             g.set_loading(false);
             g.set_playing(false);
@@ -220,6 +242,8 @@ fn apply_state(
         VideoState::Ended => {
             leave_fullscreen(&ui, &g);
             g.set_open(false);
+            g.set_loading(false);
+            g.set_quality_loading(false);
             g.set_playing(false);
             g.set_frame(Image::default());
             g.set_has_frame(false);
@@ -227,8 +251,10 @@ fn apply_state(
         VideoState::Failed(reason) => {
             leave_fullscreen(&ui, &g);
             g.set_open(false);
+            g.set_loading(false);
+            g.set_quality_loading(false);
             g.set_playing(false);
-            g.set_error(slint::SharedString::default());
+            g.set_error(reason.as_str().into());
             g.set_frame(Image::default());
             g.set_has_frame(false);
             toast::notify(ToastKind::PlaybackFailed, reason);

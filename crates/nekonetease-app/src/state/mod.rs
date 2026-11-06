@@ -54,6 +54,7 @@ pub struct AppState {
     /// may drive it without asking first; [`available`](nekonetease_video::VideoPlayer::available)
     /// is for the UI that has something to say about it.
     pub video: Arc<nekonetease_video::VideoPlayer>,
+    pub mv_cache_downloads: crate::library::mv_cache::CacheDownloads,
     /// Fault counters the output device's error callback writes into, on the
     /// audio thread. Drained by `tasks::audio_health`, the output's reopen being the
     /// one other reader.
@@ -265,6 +266,7 @@ impl AppState {
             player_state,
             engine,
             video,
+            mv_cache_downloads: crate::library::mv_cache::CacheDownloads::default(),
             audio_health,
             sinks,
             position_tx,

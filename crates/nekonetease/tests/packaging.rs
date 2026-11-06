@@ -349,24 +349,32 @@ fn workflow_job_env<'a>(src: &'a str, job: &str, key: &str) -> Option<&'a str> {
         .map(|value| value.trim().trim_matches(['"', '\'']))
 }
 
-/// Keep useful file/line backtraces while avoiding full debug info on CI test builds.
+/// Linux's generated UI and workspace tests exceed the runner's memory with line tables.
+/// Pin the bounded build profiles the runners support; Windows only checks all targets until
+/// its libmpv SDK is provisioned, so retaining line tables there costs no test link peak.
 #[test]
-fn workspace_test_jobs_keep_line_tables_for_backtraces() {
+fn workspace_validation_jobs_keep_bounded_debug_profiles() {
     const KEYS: [&str; 2] = ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"];
-    const TEST_JOBS: [&str; 2] = ["test-linux", "test-windows"];
+    const PROFILES: [(&str, &str); 3] =
+        [("clippy", "0"), ("test-linux", "0"), ("test-windows", "line-tables-only")];
 
     let path = Path::new(REPO_ROOT).join(".github/workflows/release.yml");
     let workflow = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(!workflow.is_empty(), "unreadable or empty: {}", path.display());
 
-    for key in KEYS {
-        for job in TEST_JOBS {
+    for (job, expected) in PROFILES {
+        for key in KEYS {
             assert_eq!(
                 workflow_job_env(&workflow, job, key),
-                Some("line-tables-only"),
-                "release.yml's `{job}` must keep `file:line` in its backtraces"
+                Some(expected),
+                "release.yml's `{job}` must keep its supported debug-info budget"
             );
         }
+    }
+    for job in ["clippy", "test-linux"] {
+        let jobs = workflow_job_env(&workflow, job, "CARGO_BUILD_JOBS")
+            .and_then(|value| value.parse::<usize>().ok());
+        assert!(matches!(jobs, Some(1..=2)), "`{job}` must limit concurrent compiler memory");
     }
 }
 

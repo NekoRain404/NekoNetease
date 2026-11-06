@@ -31,7 +31,6 @@ pub enum BufferState {
 
 struct Shared {
     cancelled: AtomicBool,
-    finished: AtomicBool,
     state: AtomicU8,
 }
 
@@ -65,11 +64,8 @@ impl BufferedAudioSource {
     {
         let (sender, receiver) = sync_channel(PCM_QUEUE_BLOCKS);
         let (ready_sender, ready_receiver) = sync_channel(1);
-        let shared = Arc::new(Shared {
-            cancelled: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-            state: AtomicU8::new(BUFFERING),
-        });
+        let shared =
+            Arc::new(Shared { cancelled: AtomicBool::new(false), state: AtomicU8::new(BUFFERING) });
         let worker_shared = Arc::clone(&shared);
         thread::Builder::new()
             .name("neko-decoder".to_owned())
@@ -79,7 +75,6 @@ impl BufferedAudioSource {
                     Err(error) => {
                         worker_shared.state.store(ENDED, Ordering::Release);
                         let _ = ready_sender.send(Err(error));
-                        worker_shared.finished.store(true, Ordering::Release);
                         return;
                     }
                 };
@@ -94,15 +89,12 @@ impl BufferedAudioSource {
                     let _ = ready_sender.send(Err(AppError::Player(
                         "Decoder produced no audio samples".to_owned(),
                     )));
-                    worker_shared.finished.store(true, Ordering::Release);
                     return;
                 }
                 if sender.send(first).is_err() {
-                    worker_shared.finished.store(true, Ordering::Release);
                     return;
                 }
                 if ready_sender.send(Ok(metadata)).is_err() {
-                    worker_shared.finished.store(true, Ordering::Release);
                     return;
                 }
 
@@ -112,7 +104,6 @@ impl BufferedAudioSource {
                         break;
                     }
                 }
-                worker_shared.finished.store(true, Ordering::Release);
             })
             .map_err(|error| AppError::io("Unable to start the audio decoder worker", error))?;
 
@@ -138,7 +129,6 @@ impl Iterator for BufferedAudioSource {
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(sample) = self.current.next() {
-            self.shared.state.store(PLAYING, Ordering::Release);
             return Some(sample);
         }
 
@@ -148,11 +138,13 @@ impl Iterator for BufferedAudioSource {
                 self.shared.state.store(PLAYING, Ordering::Release);
                 self.current.next()
             }
-            Err(TryRecvError::Empty) if !self.shared.finished.load(Ordering::Acquire) => {
+            Err(TryRecvError::Empty) => {
                 self.shared.state.store(BUFFERING, Ordering::Release);
                 None
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+            // Disconnection is observed only after all queued blocks are consumed.
+            // A separate completion flag can race an earlier empty-queue observation.
+            Err(TryRecvError::Disconnected) => {
                 self.shared.state.store(ENDED, Ordering::Release);
                 None
             }
@@ -215,92 +207,5 @@ fn read_block<S: AudioSource>(source: &mut S, cancelled: &AtomicBool) -> Vec<Sam
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::num::NonZero;
-    use std::sync::{Condvar, Mutex};
-
-    struct GatedSource {
-        position: usize,
-        release: Arc<(Mutex<bool>, Condvar)>,
-    }
-
-    impl Iterator for GatedSource {
-        type Item = Sample;
-
-        fn next(&mut self) -> Option<Self::Item> {
-            if self.position == PCM_BLOCK_SAMPLES {
-                let (released, wake) = &*self.release;
-                let mut released = released.lock().ok()?;
-                while !*released {
-                    released = wake.wait(released).ok()?;
-                }
-            }
-            if self.position > PCM_BLOCK_SAMPLES {
-                return None;
-            }
-            let sample = if self.position == PCM_BLOCK_SAMPLES { 0.75 } else { 0.25 };
-            self.position += 1;
-            Some(sample)
-        }
-    }
-
-    impl AudioSource for GatedSource {
-        fn channels(&self) -> ChannelCount {
-            NonZero::<u16>::MIN
-        }
-
-        fn sample_rate(&self) -> SampleRate {
-            NonZero::new(44_100).unwrap_or(NonZero::<u32>::MIN)
-        }
-
-        fn format(&self) -> SourceFormat {
-            SourceFormat::F32
-        }
-
-        fn dsp_engaged(&self) -> bool {
-            false
-        }
-
-        fn total_duration(&self) -> Option<Duration> {
-            Some(Duration::from_secs(1))
-        }
-
-        fn try_seek(&mut self, _pos: Duration) -> Result<(), SeekError> {
-            Err(SeekError::NotSupported { underlying_source: "test source" })
-        }
-    }
-
-    #[test]
-    fn an_empty_pull_during_buffering_is_not_end_of_stream() -> Result<(), AppError> {
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let source_release = Arc::clone(&release);
-        let mut source = BufferedAudioSource::open(move || {
-            Ok(GatedSource { position: 0, release: source_release })
-        })?;
-
-        for _ in 0..PCM_BLOCK_SAMPLES {
-            assert_eq!(source.next(), Some(0.25));
-        }
-        assert_eq!(source.next(), None);
-        assert_eq!(source.state(), BufferState::Buffering);
-        assert!(source.is_buffering());
-
-        let (released, wake) = &*release;
-        *released.lock().map_err(|_| AppError::Player("test gate poisoned".to_owned()))? = true;
-        wake.notify_one();
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        let recovered = loop {
-            if let Some(sample) = source.next() {
-                break Some(sample);
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            thread::sleep(SOURCE_POLL_INTERVAL);
-        };
-        assert_eq!(recovered, Some(0.75));
-        assert_eq!(source.state(), BufferState::Playing);
-        Ok(())
-    }
-}
+#[path = "tests/buffered_tests.rs"]
+mod tests;

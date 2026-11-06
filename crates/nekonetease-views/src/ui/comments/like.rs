@@ -9,6 +9,7 @@ pub(super) struct LikeSnapshot {
     remote_id: SharedString,
     liked: bool,
     liked_count: i32,
+    revision: i32,
 }
 
 /// Flips one row before the request runs. The remote id must still match the click, so a
@@ -31,12 +32,14 @@ pub(super) fn apply(
         remote_id: row.remote_id.clone(),
         liked: row.liked,
         liked_count: row.liked_count,
+        revision: row.like_revision.wrapping_add(1),
     };
     let delta = if next { 1 } else { -1 };
     model.set_row_data(
         index,
         CommentRow {
             liked: next,
+            like_revision: snapshot.revision,
             liked_count: row.liked_count.saturating_add(delta).max(0),
             ..row
         },
@@ -46,7 +49,7 @@ pub(super) fn apply(
 
 pub(super) fn rollback(model: &ModelRc<CommentRow>, snapshot: &LikeSnapshot) {
     let Some(row) = model.row_data(snapshot.index) else { return };
-    if row.remote_id != snapshot.remote_id {
+    if row.remote_id != snapshot.remote_id || row.like_revision != snapshot.revision {
         return;
     }
     model.set_row_data(

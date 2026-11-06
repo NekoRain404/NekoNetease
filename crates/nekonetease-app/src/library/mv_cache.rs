@@ -18,6 +18,11 @@ use nekonetease_core::config::Paths;
 use nekonetease_core::error::{AppError, AppResult, describe};
 use nekonetease_core::utils::atomic_file::write_with_sync;
 use nekonetease_net::services::net::range_reader::RangeReader;
+use tokio_util::sync::CancellationToken;
+
+#[path = "mv_cache_downloads.rs"]
+mod downloads;
+pub use downloads::CacheDownloads;
 
 /// The cache's share of the disk. Eight gigabytes holds roughly eighty 1080p videos, or several
 /// hundred at 720p — a rotation's worth of the videos a listener returns to, which is the window
@@ -55,10 +60,11 @@ const DEFAULT_EXTENSION: &str = "mp4";
 /// stem would make the file `.mp4`, a hidden file with no name.
 const DEFAULT_FILE_STEM: &str = "video";
 
-/// How much of a title survives into a filename. Long titles are common and most filesystems stop
-/// at 255 bytes; 120 characters leaves room for the extension, the duplicate suffix and a
-/// multi-byte title.
+/// Keep familiar short ASCII names while additionally bounding the UTF-8 byte length below.
 const MAX_FILE_STEM_CHARS: usize = 120;
+
+/// Leave room below a 255-byte filename limit for ` (10000).webm` and atomic-write temp suffixes.
+const MAX_FILE_STEM_BYTES: usize = 180;
 
 /// How many `name (n).ext` candidates are tried before the name is refused. A loop with no bound
 /// is the one shape that can spin forever on a directory that rejects a name for a reason other
@@ -115,22 +121,39 @@ pub async fn cache_video(
     url: &str,
 ) -> AppResult<Option<PathBuf>> {
     let dir = cache_dir(paths);
-    let extension = extension_for_url(url);
     let url = url.to_owned();
     tokio::task::spawn_blocking(move || {
-        let reader = RangeReader::open(&url)
-            .map_err(|error| AppError::network("MV cache download failed", error))?;
-        if reader.byte_len().is_some_and(|size| size > ENTRY_MAX_BYTES) {
-            return Ok(None);
-        }
-        let entry = write_entry(&dir, mv_id, quality, extension, reader, ENTRY_MAX_BYTES)?;
-        if let Err(error) = sweep_dir(&dir, SystemTime::now(), CACHE_MAX_BYTES, ENTRY_TTL) {
-            log::warn!("MV cache trim failed: {}", describe(&error));
-        }
-        Ok(Some(entry))
+        cache_video_blocking(&dir, mv_id, quality, &url, CancellationToken::new())
     })
     .await
     .map_err(AppError::io_source)?
+}
+
+fn cache_video_blocking(
+    dir: &Path,
+    mv_id: i64,
+    quality: u16,
+    url: &str,
+    token: CancellationToken,
+) -> AppResult<Option<PathBuf>> {
+    if token.is_cancelled() {
+        return Ok(None);
+    }
+    let reader = RangeReader::open(url)
+        .map_err(|error| AppError::network("MV cache download failed", error))?;
+    if reader.byte_len().is_some_and(|size| size > ENTRY_MAX_BYTES) {
+        return Ok(None);
+    }
+    let entry = dir.join(entry_name(mv_id, quality, extension_for_url(url)));
+    let reader = downloads::CancelledReader { reader, token };
+    write_capped_validated(&entry, reader, ENTRY_MAX_BYTES, |source| {
+        source.ensure_active()?;
+        Ok(source.reader.byte_len())
+    })?;
+    if let Err(error) = sweep_dir(dir, SystemTime::now(), CACHE_MAX_BYTES, ENTRY_TTL) {
+        log::warn!("MV cache trim failed: {}", describe(&error));
+    }
+    Ok(Some(entry))
 }
 
 /// Saves `url` under `title`'s name in the user's Downloads folder and returns the file written.
@@ -154,7 +177,9 @@ pub async fn download(paths: &Paths, title: &str, url: &str) -> AppResult<PathBu
             )));
         }
         let path = reserve_download_path(&dir, &stem, extension)?;
-        if let Err(error) = write_capped(&path, reader, DOWNLOAD_MAX_BYTES) {
+        if let Err(error) =
+            write_capped_checked(&path, reader, DOWNLOAD_MAX_BYTES, RangeReader::byte_len)
+        {
             // The reservation is an empty file; left behind it would read as a finished download
             // to the file manager this failure never reveals.
             let _ = std::fs::remove_file(&path);
@@ -254,7 +279,15 @@ fn download_dir(paths: &Paths) -> PathBuf {
 /// The title as a filename stem, and the one place a display name is made safe for a filesystem.
 fn download_stem(title: &str) -> String {
     let cleaned: String = title.chars().map(|ch| if names_a_path(ch) { '_' } else { ch }).collect();
-    let stem: String = cleaned.chars().take(MAX_FILE_STEM_CHARS).collect();
+    let mut byte_len = 0;
+    let stem: String = cleaned
+        .chars()
+        .take(MAX_FILE_STEM_CHARS)
+        .take_while(|ch| {
+            byte_len += ch.len_utf8();
+            byte_len <= MAX_FILE_STEM_BYTES
+        })
+        .collect();
     let stem = stem.trim().trim_matches('.').trim();
     if stem.is_empty() { DEFAULT_FILE_STEM.to_owned() } else { stem.to_owned() }
 }
@@ -292,11 +325,36 @@ fn reserve_download_path(dir: &Path, stem: &str, extension: &str) -> AppResult<P
 /// extra byte is what tells an exact fit from an overrun, and the temp file is discarded either
 /// way.
 fn write_capped(path: &Path, source: impl Read, max_bytes: u64) -> AppResult<()> {
-    let mut source = source.take(max_bytes + 1);
+    write_capped_checked(path, source, max_bytes, |_| None)
+}
+
+/// Inspect the length after copying: a later range response can reveal a previously unknown total.
+/// This runs inside the atomic write, before a complete-looking filename becomes visible.
+fn write_capped_checked<R: Read>(
+    path: &Path,
+    source: R,
+    max_bytes: u64,
+    byte_len: impl FnOnce(&R) -> Option<u64>,
+) -> AppResult<()> {
+    write_capped_validated(path, source, max_bytes, |source| Ok(byte_len(source)))
+}
+
+fn write_capped_validated<R: Read>(
+    path: &Path,
+    mut source: R,
+    max_bytes: u64,
+    validate: impl FnOnce(&R) -> AppResult<Option<u64>>,
+) -> AppResult<()> {
     write_with_sync(path, |writer| {
-        let written = std::io::copy(&mut source, writer)?;
+        let written = std::io::copy(&mut source.by_ref().take(max_bytes + 1), writer)?;
         if written > max_bytes {
             return Err(AppError::Validation(format!("media body exceeded {max_bytes} bytes")));
+        }
+        if validate(&source)?.is_some_and(|expected| written != expected) {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "video body did not match its declared length",
+            )));
         }
         Ok(())
     })

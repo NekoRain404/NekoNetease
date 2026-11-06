@@ -29,9 +29,22 @@ impl CloudService {
         }
 
         self.begin_transition().await;
+        // Restoring this same saved identity must not make offline playback wait for the
+        // account endpoint. This is only a local-cache selector; no API authorization is added.
+        *self.offline_account_id.write() = saved.account_id.filter(|id| *id > 0);
         self.client.restore_cookie(&saved.cookie).await;
         match self.client.account().await {
             Ok(account) => {
+                *self.offline_account_id.write() = Some(account.id);
+                // Upgrade old saved sessions with the verified identity, so the next offline
+                // launch can select this account's local cache without contacting the API.
+                if saved.account_id != Some(account.id) {
+                    let upgraded = StoredSession { account_id: Some(account.id), ..saved };
+                    if let Ok(serialized) = serde_json::to_string(&upgraded) {
+                        let _ = tokio::task::spawn_blocking(move || write_credential(&serialized))
+                            .await;
+                    }
+                }
                 self.guest_initialized.store(true, Ordering::Release);
                 self.publish(Some(account), None, self.status().remember_available);
                 Ok(true)
@@ -40,12 +53,14 @@ impl CloudService {
                 self.client.clear_session().await;
                 self.guest_initialized.store(false, Ordering::Release);
                 if matches!(error, nekonetease_net::netease::Error::Authentication) {
+                    *self.offline_account_id.write() = None;
                     let removed = tokio::task::spawn_blocking(delete_credential)
                         .await
                         .is_ok_and(|result| result.is_ok());
                     self.publish(None, Some("保存的登录已失效，请重新登录。".into()), removed);
                     Ok(false)
                 } else {
+                    *self.offline_account_id.write() = saved.account_id.filter(|id| *id > 0);
                     *self.pending_restore.lock().await = Some(saved);
                     self.publish(
                         None,
@@ -205,6 +220,7 @@ impl CloudService {
 
     pub(super) async fn begin_transition(&self) {
         self.account_tasks.read().cancel();
+        *self.offline_account_id.write() = None;
         self.liked_ids_revision.fetch_add(1, Ordering::AcqRel);
         *self.liked_ids_cache.write() = None;
         *self.recent_songs_cache.write() = None;
@@ -236,6 +252,7 @@ impl CloudService {
             version: SESSION_VERSION,
             device_id: self.client.device_id().to_owned(),
             cookie,
+            account_id: Some(account.id),
         };
         let serialized = serde_json::to_string(&saved)
             .map_err(|_| AppError::network_msg("无法保存网易云登录状态"))?;
@@ -246,6 +263,7 @@ impl CloudService {
         } else {
             Some("本机凭据存储不可用，本次登录只保留在内存中。".into())
         };
+        *self.offline_account_id.write() = Some(account.id);
         self.publish(Some(account.clone()), notice, remembered);
         Ok(account)
     }

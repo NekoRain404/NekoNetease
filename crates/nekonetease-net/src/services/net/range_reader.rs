@@ -98,7 +98,9 @@ impl RangeReader {
     }
 
     fn fill_range(&mut self) -> Result<(), MediaError> {
-        let start = self.position / CHUNK_BYTES * CHUNK_BYTES;
+        // A server may return less than requested; aligning down can fetch the same short
+        // prefix again without ever reaching the position we need to read.
+        let start = self.position;
         let mut end = start.saturating_add(CHUNK_BYTES - 1);
         if let Some(byte_len) = self.byte_len {
             if start >= byte_len {
@@ -127,6 +129,9 @@ impl RangeReader {
             Ok(())
         } else if response.status().is_success() {
             let (mut file, byte_len) = spool(response)?;
+            if self.byte_len.is_some_and(|known| known != byte_len) {
+                return Err(MediaError::InvalidRange);
+            }
             file.seek(SeekFrom::Start(self.position)).map_err(|_| MediaError::TemporaryFile)?;
             self.byte_len = Some(byte_len);
             self.storage = Storage::Spool(file);
@@ -173,7 +178,10 @@ impl Read for RangeReader {
                 let available = bytes.len().saturating_sub(offset);
                 let count = available.min(buffer.len());
                 if count == 0 {
-                    return Ok(0);
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "media range ended before the requested position",
+                    ));
                 }
                 buffer[..count].copy_from_slice(&bytes[offset..offset + count]);
                 self.position = self.position.saturating_add(count as u64);
@@ -251,7 +259,8 @@ fn bounded_chunk(response: Response) -> Result<Vec<u8>, MediaError> {
 }
 
 fn spool(response: Response) -> Result<(File, u64), MediaError> {
-    if response.content_length().is_some_and(|len| len > MAX_SPOOL_BYTES) {
+    let declared_len = response.content_length();
+    if declared_len.is_some_and(|len| len > MAX_SPOOL_BYTES) {
         return Err(MediaError::SpoolTooLarge);
     }
     let mut file = tempfile::tempfile().map_err(|_| MediaError::TemporaryFile)?;
@@ -259,6 +268,9 @@ fn spool(response: Response) -> Result<(File, u64), MediaError> {
     let byte_len = io::copy(&mut response, &mut file).map_err(|_| MediaError::Transport)?;
     if byte_len > MAX_SPOOL_BYTES {
         return Err(MediaError::SpoolTooLarge);
+    }
+    if declared_len.is_some_and(|expected| expected != byte_len) {
+        return Err(MediaError::InvalidRange);
     }
     file.seek(SeekFrom::Start(0)).map_err(|_| MediaError::TemporaryFile)?;
     Ok((file, byte_len))
@@ -278,116 +290,5 @@ fn io_error(error: MediaError) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Write;
-    use std::net::{TcpListener, TcpStream};
-    use std::sync::{Arc, Mutex};
-    use std::thread;
-
-    fn request(stream: &mut TcpStream) -> io::Result<String> {
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let mut bytes = Vec::new();
-        let mut chunk = [0; 1024];
-        while !bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        String::from_utf8(bytes).map_err(io::Error::other)
-    }
-
-    fn listener_url(listener: &TcpListener) -> io::Result<String> {
-        Ok(format!("http://{}/track.mp3", listener.local_addr()?))
-    }
-
-    #[test]
-    fn reads_and_seeks_through_bounded_range_chunks() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let url = listener_url(&listener)?;
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let body: Vec<u8> =
-            (0..180_000).map(|index| u8::try_from(index % 251).unwrap_or_default()).collect();
-        let server_body = body.clone();
-        let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept()?;
-                let request = request(&mut stream)?;
-                let range = request
-                    .lines()
-                    .find(|line| line.to_ascii_lowercase().starts_with("range:"))
-                    .ok_or_else(|| io::Error::other("Range header missing"))?
-                    .split_once('=')
-                    .ok_or_else(|| io::Error::other("range value missing"))?
-                    .1
-                    .trim();
-                seen.lock()
-                    .map_err(|_| io::Error::other("requests lock poisoned"))?
-                    .push(format!("bytes={range}"));
-                let (start, end) = range
-                    .trim_start_matches("bytes=")
-                    .split_once('-')
-                    .ok_or_else(|| io::Error::other("range span missing"))?;
-                let start: usize = start.parse().map_err(io::Error::other)?;
-                let end: usize =
-                    end.parse::<usize>().map_err(io::Error::other)?.min(server_body.len() - 1);
-                let bytes = &server_body[start..=end];
-                write!(
-                    stream,
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    server_body.len(),
-                    bytes.len()
-                )?;
-                stream.write_all(bytes)?;
-            }
-            Ok::<(), io::Error>(())
-        });
-
-        let mut reader = RangeReader::open(&url)?;
-        assert_eq!(reader.byte_len(), Some(u64::try_from(body.len())?));
-        let mut first = [0; 8];
-        assert_eq!(reader.read(&mut first)?, first.len());
-        assert_eq!(&first, &body[..first.len()]);
-        reader.seek(SeekFrom::Start(100_000))?;
-        let mut later = [0; 8];
-        assert_eq!(reader.read(&mut later)?, later.len());
-        assert_eq!(&later, &body[100_000..100_008]);
-        server.join().map_err(|_| io::Error::other("mock range server panicked"))??;
-        assert_eq!(
-            *requests.lock().map_err(|_| io::Error::other("requests lock poisoned"))?,
-            ["bytes=0-65535", "bytes=65536-131071"]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn spools_servers_that_ignore_the_range_header() -> Result<(), Box<dyn std::error::Error>> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let url = listener_url(&listener)?;
-        let body: Vec<u8> =
-            (0..8192).map(|index| u8::try_from(index % 239).unwrap_or_default()).collect();
-        let server_body = body.clone();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept()?;
-            let _ = request(&mut stream)?;
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                server_body.len()
-            )?;
-            stream.write_all(&server_body)?;
-            Ok::<(), io::Error>(())
-        });
-
-        let mut reader = RangeReader::open(&url)?;
-        reader.seek(SeekFrom::Start(4000))?;
-        let mut bytes = [0; 12];
-        assert_eq!(reader.read(&mut bytes)?, bytes.len());
-        assert_eq!(&bytes, &body[4000..4012]);
-        server.join().map_err(|_| io::Error::other("mock sequential server panicked"))??;
-        Ok(())
-    }
-}
+#[path = "tests/range_reader_tests.rs"]
+mod tests;

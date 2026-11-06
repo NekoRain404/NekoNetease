@@ -15,6 +15,7 @@ import { FocusLossWatcher } from "focus-loss-watcher.slint";
 // hold each other's highlight. `close-on-click` because every entry here acts and dismisses.
 export component PillOverflowMenu inherits Rectangle {
     in property <string> menu-id;
+    in property <bool> enabled: true;
     in property <string> tooltip-text;
     // The trigger's own face, for a menu standing in for a value the user is choosing between
     // rather than for actions hidden behind a glyph. Both defaults keep the three-dot pill every
@@ -42,7 +43,15 @@ export component PillOverflowMenu inherits Rectangle {
     width: btn.width;
     height: 32px;
 
+    changed enabled => {
+        if (!root.enabled && root.holds-highlight) {
+            pop.close();
+            PopupHighlight.id = "";
+        }
+    }
+
     btn := PillButton {
+        enabled: root.enabled;
         // `more_vert` by default, the glyph the Now Playing bar's overflow already uses, so the
         // two read as one control. It is also the one in `scripts/icons.txt`; `more_horiz` is not
         // subsetted into the shipped face and renders as tofu.

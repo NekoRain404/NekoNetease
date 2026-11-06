@@ -93,6 +93,35 @@ async fn triggers_work_after_re_enable() -> Result<(), AppError> {
 }
 
 #[tokio::test]
+async fn rolling_back_a_bulk_chunk_preserves_triggers_and_clears_its_debt() -> Result<(), AppError>
+{
+    let db = DbPool::test_pool().await?;
+    queries::folder::insert_folder(&db, "/music", true).await?;
+    let installed = trigger_sql(&db).await?;
+    // The nine bulk-scan triggers plus the two playlist-item counters.
+    assert_eq!(installed.len(), 11);
+
+    let mut tx = db.write().begin().await?;
+    queries::stats::mark_stats_dirty(&mut tx).await?;
+    queries::stats::disable_stats_triggers(&mut tx).await?;
+    assert!(queries::stats::stats_need_recalculation(&mut tx).await?);
+    tx.rollback().await?;
+
+    assert_eq!(trigger_sql(&db).await?, installed);
+    let mut tx = db.write().begin().await?;
+    assert!(!queries::stats::stats_need_recalculation(&mut tx).await?);
+    tx.commit().await?;
+
+    insert_test_track(&db, "/music/t1.mp3", "Song A", "Artist X", "Album P", "Rock").await?;
+    let counts: (i64, i64) =
+        sqlx::query_as("SELECT track_count, total_duration_ms FROM albums WHERE name = 'Album P'")
+            .fetch_one(db.read())
+            .await?;
+    assert_eq!(counts, (1, 180_000));
+    Ok(())
+}
+
+#[tokio::test]
 async fn disable_enable_recalculate_full_cycle() -> Result<(), AppError> {
     let db = DbPool::test_pool().await?;
     queries::folder::insert_folder(&db, "/music", true).await?;
@@ -123,6 +152,44 @@ async fn disable_enable_recalculate_full_cycle() -> Result<(), AppError> {
         .fetch_one(db.read())
         .await?;
     assert_eq!(art.0, 3, "trigger should increment from recalculated base");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_recovery_rolls_back_stats_and_retains_the_debt() -> Result<(), AppError> {
+    let db = DbPool::test_pool().await?;
+    queries::folder::insert_folder(&db, "/music", true).await?;
+    insert_test_track(&db, "/music/t1.mp3", "Song A", "Artist X", "Album P", "Rock").await?;
+    let installed = trigger_sql(&db).await?;
+
+    let mut tx = db.write().begin().await?;
+    sqlx::query("UPDATE albums SET track_count = 7").execute(&mut *tx).await?;
+    queries::stats::mark_stats_dirty(&mut tx).await?;
+    sqlx::query(
+        "CREATE TRIGGER reject_recovery BEFORE UPDATE ON library_maintenance \
+         WHEN NEW.stats_dirty = 0 BEGIN SELECT RAISE(FAIL, 'injected failure'); END",
+    )
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let before = every_stat(&db).await?;
+
+    assert!(queries::stats::recover_pending_stats(db.write()).await.is_err());
+    assert_eq!(every_stat(&db).await?, before, "a failed repair must be atomic");
+    assert_eq!(trigger_sql(&db).await?, installed);
+    let mut tx = db.write().begin().await?;
+    assert!(queries::stats::stats_need_recalculation(&mut tx).await?);
+    sqlx::query("DROP TRIGGER reject_recovery").execute(&mut *tx).await?;
+    tx.commit().await?;
+
+    queries::stats::recover_pending_stats(db.write()).await?;
+    let count: i64 = sqlx::query_scalar("SELECT track_count FROM albums WHERE name = 'Album P'")
+        .fetch_one(db.read())
+        .await?;
+    assert_eq!(count, 1);
+    let mut tx = db.write().begin().await?;
+    assert!(!queries::stats::stats_need_recalculation(&mut tx).await?);
+    tx.commit().await?;
     Ok(())
 }
 

@@ -3129,6 +3129,10 @@ msgstr "Pozwól GPU dekodować teledyski, gdy system to obsługuje"
 msgid "Loading video…"
 msgstr "Ładowanie wideo…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Głośność: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Teledyski"

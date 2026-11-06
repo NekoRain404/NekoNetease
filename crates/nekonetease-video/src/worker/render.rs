@@ -13,6 +13,43 @@ use tokio::sync::watch;
 use crate::frame::VideoFrame;
 use crate::render_sw::SwRenderContext;
 
+/// Replaced watch values no longer belong to the channel, but a slow UI may still be copying
+/// them. Keep at most three candidates and reuse only allocations with no remaining reader.
+#[derive(Default)]
+struct FrameBuffers {
+    retired: Vec<Arc<VideoFrame>>,
+}
+
+impl FrameBuffers {
+    fn retire(&mut self, frame: Option<Arc<VideoFrame>>) {
+        if let Some(frame) = frame {
+            if self.retired.len() == 3 {
+                self.retired.remove(0);
+            }
+            self.retired.push(frame);
+        }
+    }
+
+    fn take(&mut self) -> Vec<u8> {
+        let Some(index) = self.retired.iter().position(|frame| Arc::strong_count(frame) == 1)
+        else {
+            return Vec::new();
+        };
+        match Arc::try_unwrap(self.retired.swap_remove(index)) {
+            Ok(frame) => frame.pixels,
+            Err(frame) => {
+                self.retired.push(frame);
+                Vec::new()
+            }
+        }
+    }
+}
+
+enum FramePublication {
+    Stale,
+    Published(Option<Arc<VideoFrame>>),
+}
+
 /// What the render thread is waiting for.
 ///
 /// `epoch` advances whenever the surface the last frame belongs to is gone (reset) or its size
@@ -93,8 +130,21 @@ impl RenderControl {
         self.wake.notify_all();
     }
 
-    fn is_current(&self, epoch: u64) -> bool {
-        self.lock().epoch == epoch
+    /// Validation and publication share the reset lock: checking first and publishing after
+    /// unlocking could put an old frame back after the event thread cleared the surface.
+    fn publish_if_current(
+        &self,
+        epoch: u64,
+        frames: &watch::Sender<Option<Arc<VideoFrame>>>,
+        frame: Arc<VideoFrame>,
+    ) -> FramePublication {
+        let signal = self.lock();
+        if signal.stop || signal.epoch != epoch {
+            return FramePublication::Stale;
+        }
+        let previous = frames.send_replace(Some(frame));
+        drop(signal);
+        FramePublication::Published(previous)
     }
 }
 
@@ -185,6 +235,7 @@ fn render_loop(
 
     let mut buffer = Vec::new();
     let mut last: Option<Arc<VideoFrame>> = None;
+    let mut buffers = FrameBuffers::default();
     let mut armed = false;
     while let Some(step) = control.next_step(armed) {
         match step {
@@ -192,6 +243,7 @@ fn render_loop(
             RenderStep::Reset => {
                 last = None;
                 buffer = Vec::new();
+                buffers = FrameBuffers::default();
             }
             RenderStep::Arm => {
                 context.set_update_callback(true);
@@ -202,18 +254,10 @@ fn render_loop(
                 armed = false;
             }
             RenderStep::Render { width, height, epoch } => {
-                // Take the previous frame's buffer back once the UI has dropped its reference,
-                // rather than allocating a fresh two megabytes every frame — at 960x540 RGBA
-                // and 60 Hz that churn alone is over a hundred megabytes a second. The
-                // renderer below sizes whatever it is handed, so a recycled buffer costs one
-                // `resize` of the guard bytes rather than a zeroed full frame.
-                if buffer.is_empty()
-                    && let Some(previous) = last.take()
-                {
-                    match Arc::try_unwrap(previous) {
-                        Ok(frame) => buffer = frame.pixels,
-                        Err(still_held) => last = Some(still_held),
-                    }
+                // `last` is still held by watch until publication replaces it; reclaim only
+                // replaced values, leaving the current frame available for deduplication.
+                if buffer.is_empty() {
+                    buffer = buffers.take();
                 }
                 let ready = match context.render_if_ready(width, height, &mut buffer) {
                     Ok(ready) => ready,
@@ -222,7 +266,7 @@ fn render_loop(
                         continue;
                     }
                 };
-                if !ready || !control.is_current(epoch) {
+                if !ready {
                     continue;
                 }
                 let unchanged = last.as_ref().is_some_and(|previous| {
@@ -235,10 +279,18 @@ fn render_loop(
                 }
                 let pixels = std::mem::take(&mut buffer);
                 let frame = Arc::new(VideoFrame { width, height, pixels });
-                last = Some(Arc::clone(&frame));
-                let _ = frames.send(Some(frame));
+                if let FramePublication::Published(previous) =
+                    control.publish_if_current(epoch, &frames, Arc::clone(&frame))
+                {
+                    last = Some(frame);
+                    buffers.retire(previous);
+                }
             }
         }
     }
     context.set_update_callback(false);
 }
+
+#[cfg(test)]
+#[path = "../tests/render_buffers_tests.rs"]
+mod tests;

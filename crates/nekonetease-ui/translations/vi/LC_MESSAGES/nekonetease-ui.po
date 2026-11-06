@@ -3093,6 +3093,10 @@ msgstr "Cho GPU giải mã MV khi hệ thống hỗ trợ"
 msgid "Loading video…"
 msgstr "Đang tải video…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Âm lượng: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "MV"

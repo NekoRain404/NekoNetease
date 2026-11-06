@@ -6,6 +6,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use nekonetease_testkit::http::{TestResponse, TestServer};
 use tempfile::TempDir;
 
 use super::*;
@@ -106,6 +107,68 @@ fn a_body_exactly_on_the_cap_is_kept() -> AppResult<()> {
     let path = write_entry(&cache_dir(&paths), 7, 1080, "mp4", Cursor::new([1_u8; 4]), 4)?;
 
     assert_eq!(std::fs::metadata(&path)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn a_short_video_cannot_replace_a_complete_file() -> AppResult<()> {
+    let (_tmp, paths) = store()?;
+    let path = write(&paths, 7, 1080, b"complete")?;
+    let result = write_capped_checked(&path, Cursor::new(b"short"), 100, |_| Some(10));
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&path)?, b"complete");
+    assert_eq!(std::fs::read_dir(cache_dir(&paths))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_download_length_discovered_at_eof_is_checked_before_commit() -> AppResult<()> {
+    struct LateLength {
+        body: Cursor<&'static [u8]>,
+        declared: Option<u64>,
+    }
+    impl Read for LateLength {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            let read = self.body.read(output)?;
+            if read == 0 {
+                self.declared = Some(10);
+            }
+            Ok(read)
+        }
+    }
+    let (_tmp, paths) = store()?;
+    let path = paths.data_dir.join("download.mp4");
+    let source = LateLength { body: Cursor::new(b"short"), declared: None };
+    assert!(write_capped_checked(&path, source, 100, |source| source.declared).is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cache_video_keeps_all_short_http_ranges() -> AppResult<()> {
+    let (_tmp, paths) = store()?;
+    let body = vec![42_u8; 8192];
+    let expected = body.clone();
+    let server = TestServer::start(move |request| {
+        let start = request
+            .header("Range")
+            .and_then(|range| range.strip_prefix("bytes="))
+            .and_then(|range| range.split_once('-'))
+            .and_then(|(start, _)| start.parse::<usize>().ok())
+            .unwrap_or(0);
+        let end = (start + 4096).min(body.len());
+        TestResponse::status(206)
+            .header(
+                "Content-Range",
+                format!("bytes {start}-{}/{total}", end - 1, total = body.len()),
+            )
+            .body(body[start..end].to_vec())
+    })?;
+    let path = cache_video(&paths, 7, 1080, &server.base_url())
+        .await?
+        .ok_or_else(|| AppError::Validation("video was unexpectedly refused".to_owned()))?;
+    assert_eq!(std::fs::read(path)?, expected);
+    assert_eq!(server.requests().len(), 2);
     Ok(())
 }
 
@@ -228,5 +291,20 @@ fn a_download_reserves_the_first_free_name_and_keeps_the_taken_one() -> AppResul
     assert_eq!(first.file_name().and_then(|name| name.to_str()), Some("Song (2).mp4"));
     assert_eq!(second.file_name().and_then(|name| name.to_str()), Some("Song (3).mp4"));
     assert_eq!(std::fs::read(dir.join("Song.mp4"))?, b"existing");
+    Ok(())
+}
+
+#[test]
+fn unicode_titles_reserve_real_files_with_room_for_a_duplicate_suffix() -> AppResult<()> {
+    let tmp = TempDir::new()?;
+    for title in ["演唱会".repeat(120), "🎵".repeat(120)] {
+        let stem = download_stem(&title);
+        let first = reserve_download_path(tmp.path(), &stem, "webm")?;
+        let second = reserve_download_path(tmp.path(), &stem, "webm")?;
+        assert!(first.exists());
+        assert!(second.exists());
+        assert_ne!(first, second);
+        assert!(second.file_name().is_some_and(|name| name.len() <= 255));
+    }
     Ok(())
 }

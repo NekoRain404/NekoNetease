@@ -105,6 +105,16 @@ impl CloudService {
         .await
     }
 
+    /// All writable playlist targets under one account cancellation scope.
+    pub async fn all_created_playlists(&self) -> AppResult<Vec<Playlist>> {
+        let (account, cancellation) = self.account_snapshot()?;
+        self.account_request_in_generation(
+            self.client.all_created_playlists(account.id),
+            cancellation,
+        )
+        .await
+    }
+
     pub async fn library_playlists_page(
         &self,
         category: MusicLibraryCategory,
@@ -156,7 +166,7 @@ impl CloudService {
 
     pub async fn subscribe_playlist(&self, id: i64, subscribe: bool) -> AppResult<()> {
         validate_id("歌单", id)?;
-        self.private_request(self.client.subscribe_playlist(id, subscribe)).await
+        self.playlist_write(&[id], self.client.subscribe_playlist(id, subscribe)).await
     }
 
     pub async fn subscribe_album(&self, id: i64, subscribe: bool) -> AppResult<()> {

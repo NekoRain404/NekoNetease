@@ -69,6 +69,8 @@ impl Client {
                 )
             }
         };
+        #[cfg(feature = "test-support")]
+        let base = self.test_base_url.as_deref().unwrap_or(base);
         let url = crate::services::net::http_url(&format!("{base}{route}"))
             .ok_or(Error::InvalidResponse)?;
         let mut request = self

@@ -44,3 +44,38 @@ fn only_a_real_ordering_move_counts_as_a_switch() {
     assert!(sort_changed(true, false));
     assert!(sort_changed(false, true));
 }
+
+#[test]
+fn reply_pages_preserve_boundary_rows_and_follow_exact_server_cursors() {
+    use super::paging::replies_have_more;
+    use nekonetease_core::entities::comment::{CommentPage, ThreadComment};
+    let mut rows = Vec::new();
+    let mut cursor = -1;
+    // The overlapping row at each boundary is deduplicated without changing time by 1 ms.
+    for (ids, next, more) in [
+        (["1", "2"], 1_700_000_000_000, true),
+        (["2", "3"], 1_700_000_000_001, true),
+        (["3", "4"], 1_700_000_000_002, false),
+    ] {
+        let page = CommentPage {
+            comments: vec![ThreadComment::default(), ThreadComment::default()],
+            next_cursor: Some(next),
+            more,
+            ..Default::default()
+        };
+        append_unique(&mut rows, ids.into_iter().map(row).collect());
+        assert_eq!(replies_have_more(&page, cursor), more);
+        cursor = next;
+    }
+    assert_eq!(
+        rows.iter().map(|row| row.remote_id.as_str()).collect::<Vec<_>>(),
+        ["1", "2", "3", "4"]
+    );
+    let repeated = CommentPage {
+        comments: vec![ThreadComment::default()],
+        next_cursor: Some(cursor),
+        more: true,
+        ..Default::default()
+    };
+    assert!(!replies_have_more(&repeated, cursor));
+}

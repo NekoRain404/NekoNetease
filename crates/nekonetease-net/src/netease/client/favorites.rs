@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
 
 use serde_json::{Value, json};
 
@@ -34,6 +35,18 @@ impl Client {
             .await?;
         decode_created_playlists(&body, uid)
     }
+    /// The picker needs all owned targets. Offsets count raw server records, including
+    /// collected playlists filtered out of the returned owned set.
+    pub async fn all_created_playlists(&self, uid: i64) -> Result<Vec<Playlist>> {
+        collect_created_playlists(uid, |offset| {
+            self.request(
+                ep::USER_PLAYLISTS,
+                json!({"uid": uid, "offset": offset, "limit": 30, "includeVideo": false}),
+            )
+        })
+        .await
+    }
+
     pub async fn fm(&self) -> Result<Vec<Song>> {
         field(self.request(ep::FM, json!({})).await?, "data")
     }
@@ -115,6 +128,42 @@ impl Client {
             self.request(ep::ARTISTS, json!({"offset":offset,"limit":30,"total":true})).await?,
             "data",
         )
+    }
+}
+
+pub(super) async fn collect_created_playlists<F, Fut>(
+    uid: i64,
+    mut fetch: F,
+) -> Result<Vec<Playlist>>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = Result<Value>>,
+{
+    let mut offset = 0_u64;
+    let mut rows = Vec::new();
+    let mut seen_raw = HashSet::new();
+    let mut seen_owned = HashSet::new();
+    loop {
+        let body = fetch(offset).await?;
+        let raw = body["playlist"].as_array().ok_or(Error::InvalidResponse)?;
+        let before = seen_raw.len();
+        for row in raw {
+            if let Some(id) = row["id"].as_i64() {
+                seen_raw.insert(id);
+            }
+        }
+        let (page, more) = decode_created_playlists(&body, uid)?;
+        rows.extend(page.into_iter().filter(|row| seen_owned.insert(row.id)));
+        if !more {
+            return Ok(rows);
+        }
+        // A server repeating the same page must fail visibly instead of hanging the picker.
+        if raw.is_empty() || seen_raw.len() == before {
+            return Err(Error::InvalidResponse);
+        }
+        offset = offset
+            .checked_add(u64::try_from(raw.len()).map_err(|_| Error::InvalidResponse)?)
+            .ok_or(Error::InvalidResponse)?;
     }
 }
 

@@ -229,17 +229,26 @@ fn wire_cloud_subscribe(ui: &AppWindow, state: &AppState, playlists_ui: &Arc<Pla
         let Some(ui) = weak.upgrade() else { return };
         // The exact 64-bit id: `playlist-id` is the bounded legacy handle.
         let playlist_id = pu.detail_playlist_id();
-        if playlist_id < 0 {
+        if playlist_id < 0 || ui.global::<PlaylistDetail>().get_cloud_subscribe_busy() {
             return;
         }
+        let request = pu.detail_request.load(std::sync::atomic::Ordering::Acquire);
+        let generation = s.cloud.status().generation;
         let next = !ui.global::<PlaylistDetail>().get_cloud_subscribed();
         ui.global::<PlaylistDetail>().set_cloud_subscribe_busy(true);
         let s = s.clone();
         let weak = weak.clone();
         let runtime = s.runtime.clone();
+        let pu = pu.clone();
         runtime.spawn(async move {
             let result = s.cloud.subscribe_playlist(playlist_id, next).await;
             let _ = weak.upgrade_in_event_loop(move |ui| {
+                if s.cloud.status().generation != generation
+                    || pu.detail_playlist_id() != playlist_id
+                    || pu.detail_request.load(std::sync::atomic::Ordering::Acquire) != request
+                {
+                    return;
+                }
                 let g = ui.global::<PlaylistDetail>();
                 g.set_cloud_subscribe_busy(false);
                 match result {

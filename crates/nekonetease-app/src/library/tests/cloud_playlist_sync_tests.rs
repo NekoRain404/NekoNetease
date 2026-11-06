@@ -303,3 +303,62 @@ async fn a_cloud_playlist_already_paired_refuses_a_second_local_choice() -> Resu
     assert!(matches!(plan(&db, &request).await, Err(AppError::Validation(_))));
     Ok(())
 }
+
+#[test]
+fn matching_membership_still_records_a_changed_cloud_snapshot() {
+    let cloud = cloud("Cloud", &[1, 2]);
+    let local = local("Local", &[1, 2]);
+    let snapshot = snapshot("Cloud", "Local", &[1]);
+
+    let plan = plan_sync(&cloud, Some(&local), Some(&snapshot), SyncPolicy::LocalWins);
+
+    assert_eq!(plan.added(), [0_i64; 0]);
+    assert_eq!(plan.removed(), [0_i64; 0]);
+    assert!(!plan.is_empty(), "matching edits still advance the three-way baseline");
+}
+
+#[tokio::test]
+async fn a_shared_addition_is_recorded_before_a_later_local_removal() -> Result<(), AppError> {
+    let db = DbPool::test_pool().await?;
+    let first = insert_test_track(&db, "/music/a.mp3", "A", "Artist", "Album", "Rock").await?;
+    let second = insert_test_track(&db, "/music/b.mp3", "B", "Artist", "Album", "Rock").await?;
+    let local_id = seeded_playlist(&db, "Local", &[first]).await?;
+    let songs = [song(1, "A"), song(2, "B")];
+    let request = SyncRequest {
+        cloud_playlist_id: 904,
+        cloud_name: "Cloud",
+        cloud_songs: &songs[..1],
+        chosen_local_playlist_id: Some(local_id),
+        policy: SyncPolicy::LocalWins,
+    };
+    apply(&db, &plan(&db, &request).await?).await?;
+    queries::playlist::add_tracks_to_playlist(&db, local_id, &[second]).await?;
+    let request = SyncRequest { cloud_songs: &songs, ..request };
+
+    let shared = plan(&db, &request).await?;
+    assert!(!shared.is_empty());
+    apply(&db, &shared).await?;
+    assert_eq!(queries::cloud::playlist_link_track_ids(&db, 904).await?, [first, second]);
+
+    queries::playlist::remove_tracks_from_playlist_batch(&db, local_id, &[second]).await?;
+    let removed_locally = plan(&db, &request).await?;
+    assert_eq!(removed_locally.added(), [0_i64; 0]);
+    assert_eq!(removed_locally.conflicts(), &[SyncConflict::LocalRemovalKept(second)]);
+    apply(&db, &removed_locally).await?;
+    assert_eq!(queries::cloud::playlist_track_ids(&db, local_id).await?, [first]);
+    Ok(())
+}
+
+#[test]
+fn a_changed_cloud_order_updates_the_snapshot_without_reordering_local_tracks() {
+    let cloud = cloud("Cloud", &[2, 1]);
+    let local = local("Local", &[1, 2]);
+    let snapshot = snapshot("Cloud", "Local", &[1, 2]);
+
+    let plan = plan_sync(&cloud, Some(&local), Some(&snapshot), SyncPolicy::LocalWins);
+
+    assert_eq!(plan.added(), [0_i64; 0]);
+    assert_eq!(plan.removed(), [0_i64; 0]);
+    assert_eq!(plan.cloud_track_ids(), &[2, 1]);
+    assert!(!plan.is_empty());
+}

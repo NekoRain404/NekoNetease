@@ -796,3 +796,80 @@ fn the_counts_sum_across_chunks() {
 
     assert_eq!((ingested.inserted, ingested.rewrote_existing()), (5, true));
 }
+
+/// A process can stop after its last bulk chunk commits but before its final sweep.
+#[tokio::test]
+async fn an_unchanged_scan_recovers_statistics_after_a_committed_bulk_chunk() -> Result<(), AppError>
+{
+    let db = DbPool::test_pool().await?;
+    let folder = queries::folder::insert_folder(&db, "/music", true).await?;
+    let file = make_scanned_file("/music/song.mp3", "Song");
+    queries::ingest::commit_scan_chunk(
+        &db,
+        &[file],
+        folder.id,
+        "2024-01-01T00:00:00Z",
+        &ScanPool::default(),
+        &queries::ingest::Ingested::new(true),
+    )
+    .await?;
+    // The interrupted scan's in-memory counters are gone; no file needs reparsing.
+    queries::scan::commit_scan(&db, &folder, None, &queries::ingest::Ingested::new(false)).await?;
+
+    let album: (i64, i64) = sqlx::query_as(
+        "SELECT track_count, total_duration_ms FROM albums WHERE name = 'Test Album'",
+    )
+    .fetch_one(db.read())
+    .await?;
+    let artist: (i64, i64, i64) = sqlx::query_as(
+        "SELECT track_count, total_duration_ms, album_count FROM artists WHERE name = 'Test Artist'"
+    ).fetch_one(db.read()).await?;
+    let genre: (i64, i64) =
+        sqlx::query_as("SELECT track_count, total_duration_ms FROM genres WHERE name = 'Rock'")
+            .fetch_one(db.read())
+            .await?;
+    assert_eq!(album, (1, 180_000));
+    assert_eq!(artist, (1, 180_000, 1));
+    assert_eq!(genre, (1, 180_000));
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopening_a_database_recovers_statistics_before_any_scan() -> Result<(), AppError> {
+    let tmp = tempfile::tempdir()?;
+    let paths = nekonetease_core::config::Paths::rooted_at(tmp.path().to_path_buf());
+    paths.create_dirs()?;
+    let db = crate::database::init_database(&paths).await?;
+    let folder = queries::folder::insert_folder(&db, "/music", true).await?;
+    let file = make_scanned_file("/music/song.mp3", "Song");
+    queries::ingest::commit_scan_chunk(
+        &db,
+        &[file],
+        folder.id,
+        "2024-01-01T00:00:00Z",
+        &ScanPool::default(),
+        &queries::ingest::Ingested::new(true),
+    )
+    .await?;
+    db.close().await;
+
+    let reopened = crate::database::init_database(&paths).await?;
+    let album: (i64, i64) = sqlx::query_as(
+        "SELECT track_count, total_duration_ms FROM albums WHERE name = 'Test Album'",
+    )
+    .fetch_one(reopened.read())
+    .await?;
+    let triggers: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+            'tracks_stats_insert', 'tracks_stats_delete', 'tracks_stats_update',
+            'track_artists_stats_insert', 'track_artists_stats_delete',
+            'track_genres_stats_insert', 'track_genres_stats_delete',
+            'album_artists_stats_insert', 'album_artists_stats_delete')",
+    )
+    .fetch_one(reopened.read())
+    .await?;
+    assert_eq!(album, (1, 180_000));
+    assert_eq!(triggers, 9);
+    reopened.close().await;
+    Ok(())
+}

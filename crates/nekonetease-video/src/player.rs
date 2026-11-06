@@ -27,6 +27,7 @@ pub struct VideoPlayer {
     frames: watch::Receiver<Option<Arc<VideoFrame>>>,
     progress: watch::Receiver<(u64, u64)>,
     title: Mutex<String>,
+    playback_requested: AtomicBool,
     hwdec_enabled: Arc<AtomicBool>,
     wake: Arc<WakeHandle>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -66,6 +67,7 @@ impl VideoPlayer {
             frames,
             progress,
             title: Mutex::new(String::new()),
+            playback_requested: AtomicBool::new(false),
             hwdec_enabled,
             wake,
             worker: Mutex::new(worker),
@@ -99,7 +101,22 @@ impl VideoPlayer {
     /// Returns [`VideoError::Closed`] once [`shutdown`](Self::shutdown) has joined the worker.
     pub fn open_from(&self, url: &str, volume: f64, start_ms: u64) -> Result<(), VideoError> {
         self.set_title(title_from_url(url));
-        self.send(Command::Open { url: url.to_owned(), volume, start_ms })
+        // The surface follows caller intent immediately, independently of delayed worker
+        // states from a previous Stop. An unavailable player's commands remain no-ops.
+        self.playback_requested.store(self.available, Ordering::Release);
+        let result = self.send(Command::Open { url: url.to_owned(), volume, start_ms });
+        if result.is_err() {
+            self.playback_requested.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    /// Whether an Open is still wanted by the caller. Worker Idle/Failed notifications do
+    /// not change this: they may belong to a Stop preceding a newer Open. Stop and shutdown
+    /// clear it synchronously so delayed active states cannot reopen a closed surface.
+    #[must_use]
+    pub fn playback_requested(&self) -> bool {
+        self.playback_requested.load(Ordering::Acquire)
     }
 
     /// Seeks to an absolute position. mpv clamps the target to the file's duration.
@@ -116,6 +133,7 @@ impl VideoPlayer {
     }
 
     pub fn stop(&self) {
+        self.playback_requested.store(false, Ordering::Release);
         let _ = self.send(Command::Stop);
     }
 
@@ -178,6 +196,7 @@ impl VideoPlayer {
     /// Asks the worker to disable callbacks and release mpv, then waits for both threads.
     /// Idempotent; the app calls it before `process::exit`, where drop would never run.
     pub fn shutdown(&self) {
+        self.playback_requested.store(false, Ordering::Release);
         if !self.available {
             return;
         }

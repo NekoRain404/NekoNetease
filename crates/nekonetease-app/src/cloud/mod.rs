@@ -64,9 +64,11 @@ pub struct CloudService {
     status: watch::Sender<SessionStatus>,
     transition: Arc<Mutex<()>>,
     account_tasks: Arc<parking_lot::RwLock<CancellationToken>>,
+    offline_account_id: Arc<parking_lot::RwLock<Option<i64>>>,
     guest_initialized: Arc<AtomicBool>,
     liked_ids_cache: LikedIdsCache,
     liked_ids_revision: Arc<AtomicU64>,
+    playlist_cache_revision: Arc<AtomicU64>,
     recent_songs_cache: RecentSongsCache,
     playlist_cache: PlaylistCache,
 }
@@ -76,6 +78,8 @@ struct StoredSession {
     version: u8,
     device_id: String,
     cookie: String,
+    #[serde(default)]
+    account_id: Option<i64>,
 }
 
 impl CloudService {
@@ -112,6 +116,8 @@ impl CloudService {
             .filter(|id| valid_device_id(id));
         let client =
             device_id.and_then(|id| Client::with_device_id(id).ok()).unwrap_or_else(Client::new);
+        let offline_account_id =
+            stored.as_ref().and_then(|saved| saved.account_id).filter(|id| *id > 0);
         let initial = SessionStatus { account: None, remember_available, notice, generation: 0 };
         let (status, _) = watch::channel(initial);
 
@@ -122,9 +128,11 @@ impl CloudService {
             status,
             transition: Arc::new(Mutex::new(())),
             account_tasks: Arc::new(parking_lot::RwLock::new(CancellationToken::new())),
+            offline_account_id: Arc::new(parking_lot::RwLock::new(offline_account_id)),
             guest_initialized: Arc::new(AtomicBool::new(false)),
             liked_ids_cache: Arc::new(parking_lot::RwLock::new(None)),
             liked_ids_revision: Arc::new(AtomicU64::new(0)),
+            playlist_cache_revision: Arc::new(AtomicU64::new(0)),
             recent_songs_cache: Arc::new(parking_lot::RwLock::new(None)),
             playlist_cache: Arc::new(parking_lot::Mutex::new(LruCache::new(PLAYLIST_CACHE_CAP))),
         }
@@ -144,6 +152,17 @@ impl CloudService {
         self.account_tasks.read().clone()
     }
 
+    /// The identity that previously received full streams, including a saved session awaiting
+    /// network restoration. It grants access only to that identity's existing local cache.
+    pub(crate) fn cache_account_id(&self) -> i64 {
+        self.status()
+            .account
+            .map(|account| account.id)
+            .or(*self.offline_account_id.read())
+            .filter(|id| *id > 0)
+            .unwrap_or(0)
+    }
+
     /// Avatar bytes through the client the session already owns. The cap belongs to the caller,
     /// which is the only place that knows the size the image is drawn at.
     pub async fn fetch_avatar_bytes(&self, source: &str, max_bytes: usize) -> Option<Vec<u8>> {
@@ -153,4 +172,4 @@ impl CloudService {
 
 #[cfg(test)]
 #[path = "../tests/cloud_service_tests.rs"]
-mod tests;
+pub(crate) mod tests;

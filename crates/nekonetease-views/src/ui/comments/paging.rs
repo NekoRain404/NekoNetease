@@ -35,3 +35,12 @@ pub(super) fn advance_offset(offset: i32, returned: usize) -> i32 {
 pub(super) fn sort_changed(current_hot: bool, next_hot: bool) -> bool {
     current_hot != next_hot
 }
+
+/// A repeated cursor cannot make progress. Do not subtract milliseconds: that skips replies
+/// sharing the boundary timestamp. The next request always sends the exact server cursor.
+pub(super) fn replies_have_more(
+    page: &nekonetease_core::entities::comment::CommentPage,
+    cursor: i64,
+) -> bool {
+    page.more && !page.comments.is_empty() && page.next_cursor.is_some_and(|next| next != cursor)
+}

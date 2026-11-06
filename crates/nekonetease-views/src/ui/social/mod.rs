@@ -306,28 +306,37 @@ pub(super) fn empty_rows<T: Clone + Default + 'static>() -> ModelRc<T> {
     ModelRc::from(Rc::new(VecModel::default()))
 }
 
-pub(super) fn replace_rows<T: Clone + Default + 'static>(model: &ModelRc<T>, rows: Vec<T>) {
+#[cfg(test)]
+fn replace_rows<T: Clone + Default + 'static>(model: &ModelRc<T>, rows: Vec<T>) {
     if let Some(vec) = model.as_any().downcast_ref::<VecModel<T>>() {
         vec.set_vec(rows);
     }
 }
 
-pub(super) fn rows_of<T: Clone + Default + 'static>(model: &ModelRc<T>) -> Vec<T> {
+#[cfg(test)]
+fn rows_of<T: Clone + Default + 'static>(model: &ModelRc<T>) -> Vec<T> {
     (0..model.row_count()).filter_map(|index| model.row_data(index)).collect()
 }
 
-/// Appends what the surface does not hold yet. The service repeats an entry across adjacent pages
-/// often enough that a plain append doubles rows, and a page made only of repeats must not keep
-/// the paging footer alive.
-pub(super) fn append_unique<T: Clone>(
-    existing: &mut Vec<T>,
-    incoming: Vec<T>,
+/// Adds only new identities and notifies Slint about the appended range. Resetting the whole
+/// model would rebuild already-visible rows and disturb the user's scroll position on each page.
+/// A page made only of repeats still returns zero so it cannot keep the paging footer alive.
+pub(super) fn append_page<T: Clone + 'static>(
+    model: &ModelRc<T>,
+    mut incoming: Vec<T>,
     id: impl Fn(&T) -> String,
 ) -> usize {
-    let mut seen: HashSet<String> = existing.iter().map(&id).collect();
-    let before = existing.len();
-    existing.extend(incoming.into_iter().filter(|row| seen.insert(id(row))));
-    existing.len() - before
+    let Some(rows) = model.as_any().downcast_ref::<VecModel<T>>() else { return 0 };
+    let mut seen: HashSet<String> = (0..model.row_count())
+        .filter_map(|index| model.row_data(index))
+        .map(|row| id(&row))
+        .collect();
+    incoming.retain(|row| seen.insert(id(row)));
+    let added = incoming.len();
+    if added > 0 {
+        rows.extend(incoming);
+    }
+    added
 }
 
 #[cfg(test)]

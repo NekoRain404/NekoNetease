@@ -3129,6 +3129,10 @@ msgstr "Разрешить GPU декодировать видеоклипы, е
 msgid "Loading video…"
 msgstr "Загрузка видео…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Громкость: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "Клипы"

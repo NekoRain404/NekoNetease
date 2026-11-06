@@ -15,6 +15,7 @@ pub(super) fn to_row(comment: &ThreadComment, viewer_id: i64) -> CommentRow {
         content: comment.comment.content.as_str().into(),
         display_time: display_time(comment.comment.time_ms).into(),
         liked: comment.comment.liked,
+        like_revision: 0,
         liked_count: clamp_i64_to_i32(comment.comment.liked_count),
         reply_count: count_to_i32(comment.reply_count),
         parent_id: comment.parent_id.to_string().into(),

@@ -328,8 +328,7 @@ export component SearchView inherits Rectangle {
                     }
                 }
 
-                if Search.query != "" && Search.search-error == ""
-                    && Search.results-summary != "": HorizontalLayout {
+                if Search.query != "" && Search.results-summary != "": HorizontalLayout {
                     vertical-stretch: 0;
                     alignment: center;
                     Text {
@@ -340,11 +339,13 @@ export component SearchView inherits Rectangle {
                     Rectangle { horizontal-stretch: 1; }
                     if Search.has-previous-page || Search.has-next-page: ActionPill {
                         if Search.has-previous-page: PillButton {
+                            enabled: !Search.loading;
                             icon: "chevron_left";
                             text: @tr("Previous");
                             clicked => { Search.request-page(-1); }
                         }
                         if Search.has-next-page: PillButton {
+                            enabled: !Search.loading;
                             text: @tr("Next");
                             icon: "chevron_right";
                             clicked => { Search.request-page(1); }

@@ -13,8 +13,9 @@ use nekonetease_core::utils::toast::{self, ToastKind};
 use nekonetease_ui::{AppWindow, CommentRow, Comments};
 
 use super::{
-    comment_thread_of, empty_rows, is_current, like, models, next_replies_request, next_request,
-    paging, replace_rows, replies_are_current, replies_token, request_token, rows_of, viewer_id,
+    REQUESTS, comment_thread_of, empty_rows, is_current, like, models, next_replies_request,
+    next_request, paging, replace_rows, replies_are_current, replies_token, request_token, rows_of,
+    viewer_id,
 };
 
 /// Which model a like patch names. The floor holds its own rows, so one callback serves both.
@@ -118,20 +119,47 @@ pub(super) fn pick_sort(ui: &AppWindow, state: &AppState, hot: bool) {
 }
 
 pub(super) fn replies(ui: &AppWindow, state: &AppState, parent_id: i64) {
-    let Some(thread) = comment_thread_of(ui) else { return };
     let comments = ui.global::<Comments>();
-    let token = next_replies_request();
+    next_replies_request();
     comments.set_replies_open(true);
     comments.set_replies_parent_id(parent_id.to_string().into());
+    comments.set_replies(empty_rows());
+    comments.set_replies_cursor(SharedString::default());
+    comments.set_replies_has_more(false);
+    comments.set_replies_total(0);
+    replies_page(ui, state, parent_id, -1);
+}
+
+pub(super) fn more_replies(ui: &AppWindow, state: &AppState) {
+    let comments = ui.global::<Comments>();
+    if !comments.get_replies_open()
+        || comments.get_replies_loading()
+        || !comments.get_replies_has_more()
+    {
+        return;
+    }
+    let Some(parent_id) =
+        crate::ui::util::parse_cloud_id(comments.get_replies_parent_id().as_str())
+    else {
+        return;
+    };
+    let Ok(cursor) = comments.get_replies_cursor().as_str().parse::<i64>() else {
+        return;
+    };
+    replies_page(ui, state, parent_id, cursor);
+}
+
+fn replies_page(ui: &AppWindow, state: &AppState, parent_id: i64, cursor: i64) {
+    let Some(thread) = comment_thread_of(ui) else { return };
+    let comments = ui.global::<Comments>();
+    let token = replies_token();
     comments.set_replies_loading(true);
     comments.set_replies_error(SharedString::default());
-    comments.set_replies(empty_rows());
-
     let state = state.clone();
     let weak = ui.as_weak();
     state.runtime.clone().spawn(async move {
         let generation = state.cloud.status().generation;
-        let result = state.cloud.comment_replies(thread, parent_id).await;
+        let result = state.cloud.comment_replies_page(thread, parent_id, cursor).await;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if !replies_are_current(token)
                 || !same_session(&state, generation)
@@ -143,11 +171,17 @@ pub(super) fn replies(ui: &AppWindow, state: &AppState, parent_id: i64) {
             comments.set_replies_loading(false);
             match result {
                 Ok(page) => {
-                    let rows = page_rows(&page, &state);
+                    let mut rows = rows_of(&comments.get_replies());
+                    paging::append_unique(&mut rows, page_rows(&page, &state));
                     replace_rows(&comments.get_replies(), rows);
+                    comments.set_replies_total(models::count_to_i32(page.total));
+                    comments.set_replies_has_more(paging::replies_have_more(&page, cursor));
+                    comments.set_replies_cursor(
+                        page.next_cursor.map(|time| time.to_string()).unwrap_or_default().into(),
+                    );
                 }
                 Err(error) => {
-                    log::warn!("comments::replies({parent_id}): {}", describe(&error));
+                    log::warn!("comments::replies({parent_id}, {cursor}): {}", describe(&error));
                     comments.set_replies_error(describe(&error).into());
                 }
             }
@@ -168,7 +202,7 @@ pub(super) fn post(ui: &AppWindow, state: &AppState) {
         return;
     }
     let reply_to = crate::ui::util::parse_cloud_id(comments.get_reply_to_id().as_str());
-    let token = request_token();
+    let token = REQUESTS.post.advance();
     comments.set_posting(true);
 
     let state = state.clone();
@@ -177,11 +211,14 @@ pub(super) fn post(ui: &AppWindow, state: &AppState) {
         let generation = state.cloud.status().generation;
         let result = state.cloud.post_comment(thread, &content, reply_to).await;
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            if !is_current(token) || !same_session(&state, generation) || !showing(&ui, thread) {
+            if !REQUESTS.post.owns(token) || !showing(&ui, thread) {
                 return;
             }
             let comments = ui.global::<Comments>();
             comments.set_posting(false);
+            if !same_session(&state, generation) {
+                return;
+            }
             let posted = match result {
                 Ok(posted) => posted,
                 Err(error) => {
@@ -191,10 +228,15 @@ pub(super) fn post(ui: &AppWindow, state: &AppState) {
                 }
             };
             let row = models::to_row(&posted, viewer_id(&state));
-            comments.set_draft(SharedString::default());
-            comments.set_draft_count(0);
-            comments.set_reply_to_id(SharedString::default());
-            comments.set_reply_to_author(SharedString::default());
+            // A user may keep editing while sending: only clear the draft we sent.
+            if comments.get_draft().trim() == content
+                && crate::ui::util::parse_cloud_id(comments.get_reply_to_id().as_str()) == reply_to
+            {
+                comments.set_draft(SharedString::default());
+                comments.set_draft_count(0);
+                comments.set_reply_to_id(SharedString::default());
+                comments.set_reply_to_author(SharedString::default());
+            }
             append_posted(&ui, &row, posted.parent_id);
         });
     });
@@ -251,6 +293,7 @@ pub(super) fn toggle_like(
         return;
     };
     let token = request_token();
+    let floor_token = replies_token();
 
     let state = state.clone();
     let weak = ui.as_weak();
@@ -262,6 +305,9 @@ pub(super) fn toggle_like(
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 if !is_current(token) || !same_session(&state, generation) || !showing(&ui, thread)
                 {
+                    return;
+                }
+                if matches!(floor, Floor::Replies) && replies_token() != floor_token {
                     return;
                 }
                 let comments = ui.global::<Comments>();

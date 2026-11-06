@@ -89,6 +89,14 @@ pub(super) fn wire(ui: &AppWindow, state: &AppState, covers: Arc<RemoteCoverThum
     });
 
     let weak = ui.as_weak();
+    let s = state.clone();
+    comments.on_load_more_replies(move || {
+        if let Some(ui) = weak.upgrade() {
+            load::more_replies(&ui, &s);
+        }
+    });
+
+    let weak = ui.as_weak();
     comments.on_close_replies(move || {
         if let Some(ui) = weak.upgrade() {
             close_replies(&ui);

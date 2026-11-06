@@ -78,6 +78,8 @@ pub struct Client {
     epoch: Arc<AtomicU64>,
     device_id: String,
     wnmcid: String,
+    #[cfg(feature = "test-support")]
+    test_base_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +130,23 @@ impl Client {
             epoch: Arc::new(AtomicU64::new(0)),
             device_id,
             wnmcid: format!("{suffix}.{}.01.0", chrono_millis()),
+            #[cfg(feature = "test-support")]
+            test_base_url: None,
         }
+    }
+
+    /// Routes API calls to a local HTTP fixture without permitting production endpoint overrides.
+    #[cfg(feature = "test-support")]
+    pub fn with_test_server(address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback(), "API test fixtures must use loopback");
+        let mut client = Self::new();
+        client.test_base_url = Some(format!("http://{address}"));
+        client.http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok();
+        client
     }
 
     /// The API's only client. A build failure disables the layer instead of redirecting.

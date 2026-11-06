@@ -249,27 +249,24 @@ The other way paths arrive from outside, and the one that can arrive before ther
   `a_taken_name_is_recognised_in_both_spellings` can ask both ways. A genuine ACL denial takes the
   same arm and fails at the connect, landing back on `Unenforced`, which is where it belonged
   anyway.
-  **Recognising the name is only half of it — the forward has to survive the transport too.** A
-  named pipe has no settable I/O timeout, so `forward`'s deadline came back `Unsupported` and
-  propagated, landing on the same `Unenforced` arm and the same second window; `allow_missing_timeout`
-  carries that argument and is called at all three deadline sites. **What the deadline was *for*
-  doesn't go away with it, and neither site may hold a blocking read on a thread something else
-  needs**: `spawn_reader` takes each connection off the accept loop under a cap, `wait_for_close`
-  bounds the forwarder's ack the same way. Reach for a thread there, never a timeout — one
-  transport won't take one.
+  **Recognising the name is only half of it — the forward must survive the transport too.**
+  `single_instance::transport::DeadlineIo` enforces one wall-clock budget with nonblocking
+  I/O, including on named pipes where socket timeout setters are unsupported. Its bounded
+  sleep keeps idle readers parked, and the read-slot cap keeps the number of those threads bounded.
 
 - **The accept loop is a detached `std::thread`, not `spawn_blocking`**, as `discord/ipc.rs` runs
   its transport: a parked blocking-pool tenant is what the 32-slot cap exists to prevent. Its
   read-failure arm still calls `on_launch` with no paths: the connection is proof of a launch, and
   a selection past `MAX_PAYLOAD_LEN` should cost the user their file list, not their window.
 
-- **The frame declares its length, and that is not decoration.** Reading to EOF instead means the
-  receiver waits on the sender's close while the sender waits to know the payload landed — **both
-  block to their 2 s timeouts and the paths are dropped**, which every codec test passes straight
-  through. `a_second_launch_hands_its_paths_to_the_first_and_stands_down` is why a real socket
-  earns its setup. The sender *does* wait for the close, deliberately: exiting straight after the
-  write leaves the payload in a pipe buffer with its own handle the last one open, on the platform
-  no Linux runner covers.
+- **One launch is one queue replacement.** The sender keeps one connection for the complete
+  selection; a bounded multi-frame envelope holds selections larger than one frame. The receiver
+  aggregates before its single callback, and rejects a truncated launch rather than opening a
+  partial selection. Bare launches still send an explicit empty frame so they raise the window.
+  `single_instance::transport` owns framing, aggregate budgets, peer authentication and deadlines.
+  Unix peers must match the process's effective UID in both directions; the hashed socket name
+  itself is not authentication. Windows retains its OS named-pipe descriptor and needs separate
+  ACL verification.
 
 ## Tray and media keys
 

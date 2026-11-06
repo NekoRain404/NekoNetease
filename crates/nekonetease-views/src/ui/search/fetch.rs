@@ -272,14 +272,8 @@ pub(super) async fn kick_search_request(
     let offset = request.offset;
     let token = search_ui.fetch_token.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     let is_new_query = search_ui.state().last_query.lock().as_str() != query;
-    (*search_ui.state().last_query.lock()).clone_from(&query);
-    if is_new_query {
-        search_ui.state().cloud_favorite_overrides.lock().clear();
-        *search_ui.state().cloud_results.lock() = None;
-        search_ui.state().cloud_song_rows.lock().clear();
-        search_ui.state().cloud_entity_rows.lock().clear();
-    }
-    apply::set_loading_on_ui(search_ui, token, weak, true);
+    let keep_results = search_ui.state().prepare_cloud_request(&query, kind);
+    apply::set_loading_on_ui(search_ui, token, weak, keep_results);
 
     match state.cloud.search(&query, kind, offset).await {
         Ok(result) => {
@@ -314,6 +308,7 @@ pub(super) async fn kick_search_request(
             (*search_ui.state().cloud_entity_rows.lock()).clone_from(&entities);
             *search_ui.state().cloud_search_kind.lock() = kind;
             *search_ui.state().cloud_search_offset.lock() = offset;
+            *search_ui.state().cloud_results_request.lock() = Some(request);
             let page = SearchPageState::new(offset, total, page_count);
             let page_index = i32::try_from(offset / SEARCH_PAGE_SIZE).unwrap_or(i32::MAX);
             apply::apply_cloud_search_results(

@@ -39,6 +39,14 @@ pub(super) fn wire(ui: &AppWindow, social: &Arc<SocialUi>) {
 
     let weak = ui.as_weak();
     let handle = Arc::clone(social);
+    global.on_retry_conversations(move || {
+        if let Some(ui) = weak.upgrade() {
+            fetch::conversations_first(&handle, &ui);
+        }
+    });
+
+    let weak = ui.as_weak();
+    let handle = Arc::clone(social);
     global.on_toggle_follow(move || {
         if let Some(ui) = weak.upgrade() {
             toggle_follow(&ui, &handle);

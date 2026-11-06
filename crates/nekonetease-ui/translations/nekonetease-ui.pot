@@ -3110,6 +3110,10 @@ msgstr ""
 msgid "Loading video…"
 msgstr ""
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr ""
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr ""

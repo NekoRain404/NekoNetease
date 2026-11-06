@@ -28,12 +28,13 @@ export component MvVolume inherits Rectangle {
         alignment: center;
 
         glyph := IconButton {
+            button-enabled: root.slider-enabled;
             icon: MvPlayer.volume == 0 ? "volume_off" : "volume_up";
             diameter: 28px;
             icon-size: 18px;
             idle-fg: Theme.subtext0;
             hover-fg: Theme.text;
-            tooltip-text: @tr("Mute or unmute");
+            tooltip-text: @tr("Volume: {}%", MvPlayer.volume);
             clicked => { MvPlayer.toggle-mute(); }
         }
 

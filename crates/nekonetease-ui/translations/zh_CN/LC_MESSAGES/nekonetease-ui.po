@@ -3093,6 +3093,10 @@ msgstr "系统支持时由 GPU 解码 MV"
 msgid "Loading video…"
 msgstr "正在加载视频…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "音量：{}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "MV"

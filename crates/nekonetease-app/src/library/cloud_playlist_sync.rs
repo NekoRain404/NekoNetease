@@ -110,7 +110,8 @@ impl SyncPlan {
     }
 
     /// True when applying would change nothing: an existing playlist, no membership moves, no
-    /// rename, and a snapshot already holding both names. A creating plan is never empty.
+    /// rename, and a snapshot already holding both names and cloud membership in order.
+    /// A creating plan is never empty.
     pub fn is_empty(&self) -> bool {
         !self.creates_playlist()
             && self.added.is_empty()
@@ -282,9 +283,12 @@ pub fn plan_sync(
     }
 
     let result_name = rename_to.as_deref().unwrap_or(local.name).to_owned();
-    // The base either side needs before the next diff can read a name without re-reporting it.
+    // Refresh the base even when both sides independently made the same edit: a later local
+    // deletion must be compared with the cloud membership this apply actually observed.
     let records_link = snapshot.is_none_or(|snapshot| {
-        snapshot.cloud_name != cloud.name || snapshot.local_name != result_name
+        snapshot.cloud_name != cloud.name
+            || snapshot.local_name != result_name
+            || snapshot.track_ids != cloud.track_ids
     });
     SyncPlan {
         cloud_playlist_id: cloud.playlist_id,

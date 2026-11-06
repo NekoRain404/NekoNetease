@@ -25,6 +25,7 @@ pub async fn commit_scan(
     ingested: &Ingested,
 ) -> Result<(), AppError> {
     let mut tx = db.write().begin().await?;
+    let stats_dirty = stats::stats_need_recalculation(&mut tx).await?;
     let orphans = match walk {
         Some(walk) => {
             let db_paths = get_all_track_paths_for_folder(&mut tx, folder.id).await?;
@@ -49,7 +50,7 @@ pub async fn commit_scan(
     // No-op rescans (every file unchanged, no orphans, no inserts) skip the
     // artwork roll-ups and the full stats recalc, O(rows) sweeps that produce
     // identical values when nothing changed.
-    let any_changes = ingested.any() || !orphans.is_empty();
+    let any_changes = ingested.any() || !orphans.is_empty() || stats_dirty;
 
     if any_changes {
         roll_up_covers(&mut tx).await?;
@@ -58,13 +59,12 @@ pub async fn commit_scan(
     }
     // Small deltas (`!is_bulk`) never dropped the triggers, so per-row
     // maintenance already kept the stats correct — no recalc needed at all.
-    if is_bulk {
-        if any_changes {
-            stats::recalculate_all_stats(&mut tx).await?;
-        }
-        if bulk_orphan_purge {
-            stats::enable_stats_triggers(&mut tx).await?;
-        }
+    // An interrupted bulk scan also owes a recalc when this scan used the incremental path.
+    if stats_dirty || (is_bulk && any_changes) {
+        stats::recalculate_all_stats(&mut tx).await?;
+    }
+    if bulk_orphan_purge {
+        stats::enable_stats_triggers(&mut tx).await?;
     }
     tx.commit().await?;
 

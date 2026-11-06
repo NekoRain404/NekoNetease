@@ -3093,6 +3093,10 @@ msgstr "Biarkan GPU mendekode video musik jika sistem mendukung"
 msgid "Loading video…"
 msgstr "Memuat video…"
 
+#: ui/components/mv-volume.slint
+msgid "Volume: {}%"
+msgstr "Volume: {}%"
+
 #: ui/views/favorites/cloud-entity-detail-view.slint
 msgid "MVs"
 msgstr "MV"

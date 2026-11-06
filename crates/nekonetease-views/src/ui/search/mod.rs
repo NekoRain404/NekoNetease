@@ -131,6 +131,7 @@ impl SearchUi {
         self.album_strip_thumbs.clear();
         self.artist_strip_thumbs.clear();
         *self.inner.cloud_results.lock() = None;
+        self.inner.cloud_results_request.lock().take();
         self.inner.cloud_song_rows.lock().clear();
         self.inner.cloud_entity_rows.lock().clear();
         self.inner.cloud_search_offset.lock().clone_from(&0);
@@ -161,6 +162,7 @@ impl SearchUi {
         self.album_strip_thumbs.clear();
         self.artist_strip_thumbs.clear();
         *self.inner.cloud_results.lock() = None;
+        self.inner.cloud_results_request.lock().take();
         self.inner.cloud_song_rows.lock().clear();
         self.inner.cloud_entity_rows.lock().clear();
         self.inner.cloud_search_offset.lock().clone_from(&0);

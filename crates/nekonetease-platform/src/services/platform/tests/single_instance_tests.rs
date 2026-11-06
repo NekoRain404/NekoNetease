@@ -6,8 +6,8 @@ use interprocess::local_socket::{Stream, prelude::*};
 use tempfile::tempdir;
 
 use super::{
-    Claim, LENGTH_PREFIX_LEN, MAX_PAYLOAD_LEN, RESPAWN_ENV, allow_missing_timeout, batches_within,
-    claim, decode_paths, encode_frame, name_is_taken_on, serve, socket_name,
+    Claim, LENGTH_PREFIX_LEN, MAX_PAYLOAD_LEN, RESPAWN_ENV, batches_within, claim, decode_paths,
+    encode_frame, name_is_taken_on, serve, socket_name,
 };
 use nekonetease_testkit::{reading_env, with_env_set};
 
@@ -102,25 +102,6 @@ fn a_taken_name_is_recognised_in_both_spellings() {
          name that is merely held"
     );
     assert!(!taken_on(std::io::ErrorKind::NotFound, true));
-}
-
-/// The socket test below only ever exercises the transport the runner has, and the one that
-/// answers this question differently has no runner. Getting it wrong is not a dropped
-/// timeout: `forward` propagates, `claim` reads that as `Unenforced`, and the second launch
-/// opens a second window and a second writer onto one database.
-#[test]
-fn a_transport_without_timeouts_still_forwards() {
-    let refused = |kind| allow_missing_timeout(Err(std::io::Error::from(kind)));
-
-    assert!(
-        refused(std::io::ErrorKind::Unsupported).is_ok(),
-        "a Windows named pipe has no settable timeout, and that may not cost us the claim"
-    );
-    assert!(
-        refused(std::io::ErrorKind::BrokenPipe).is_err(),
-        "a real failure on the way to setting one is still a failure"
-    );
-    assert!(allow_missing_timeout(Ok(())).is_ok());
 }
 
 /// Keyed on the data directory, that being what two NekoNetease instances would corrupt.
@@ -273,9 +254,67 @@ fn a_selection_is_split_into_frames_the_reader_accepts() {
 }
 
 #[test]
-fn an_empty_selection_has_no_frame_and_a_single_path_is_never_split() {
-    let no_batches: Vec<&[PathBuf]> = Vec::new();
-    assert_eq!(batches_within(&[], MAX_PAYLOAD_LEN), no_batches);
+fn a_single_path_is_never_split() {
     let huge = vec![PathBuf::from(format!("/music/{}.mp3", "x".repeat(200)))];
     assert_eq!(batches_within(&huge, 8).len(), 1);
+}
+
+fn large_launch_files() -> Vec<PathBuf> {
+    let long = "x".repeat(64);
+    (0..2000).map(|index| PathBuf::from(format!("/music/{long}-{index}.mp3"))).collect()
+}
+
+/// Helper executed in a fresh test process so `claim` follows the real secondary-launch path.
+#[test]
+fn forwarded_launch_subprocess() {
+    let Some(data_dir) = std::env::var_os("NEKO_IPC_TEST_DATA") else { return };
+    let files = if std::env::var_os("NEKO_IPC_TEST_LARGE").is_some() {
+        large_launch_files()
+    } else {
+        Vec::new()
+    };
+    assert!(matches!(claim(Path::new(&data_dir), &files), Claim::Secondary));
+}
+
+#[test]
+fn a_bare_second_process_delivers_one_window_activation() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_subprocess_launch(false)
+}
+
+#[test]
+fn a_large_second_process_delivers_one_complete_selection() -> Result<(), Box<dyn std::error::Error>>
+{
+    assert_subprocess_launch(true)
+}
+
+fn assert_subprocess_launch(large: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = tempdir()?;
+    let (tx, rx) = mpsc::channel();
+    let Claim::Primary(listener) = reading_env(|| claim(data_dir.path(), &[])) else {
+        return Err("an unused data directory must be claimable".into());
+    };
+    serve(listener, move |paths| {
+        let _ = tx.send(paths);
+    });
+
+    let mut child = std::process::Command::new(nekonetease_core::utils::exe::current_exe()?);
+    child
+        .arg("forwarded_launch_subprocess")
+        .arg("--nocapture")
+        .env("NEKO_IPC_TEST_DATA", data_dir.path())
+        .env_remove(RESPAWN_ENV)
+        .env_remove("NEKO_IPC_TEST_LARGE");
+    if large {
+        child.env("NEKO_IPC_TEST_LARGE", "1");
+    }
+    assert!(child.status()?.success());
+    let expected: Vec<String> = if large {
+        large_launch_files().iter().map(|path| path.to_string_lossy().into_owned()).collect()
+    } else {
+        Vec::new()
+    };
+    assert_eq!(rx.recv_timeout(Duration::from_secs(3))?, expected);
+    assert!(rx.try_recv().is_err(), "one launch must schedule only one queue replacement");
+    Ok(())
 }

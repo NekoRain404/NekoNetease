@@ -40,21 +40,18 @@ checks only.
 - test-windows compiles every target with cargo check rather than running the suite: the test
   binaries link, and the runner has no `mpv.lib`. The matrix's Windows slots are off for the same
   reason — their packaging steps stay so restoring them is one line.
-- quality-linux installs .github/actions/linux-system-deps, explicitly runs
-  cargo check --locked -p nekonetease-ui to compile the Slint sources, then runs workspace Clippy
-  with -D warnings.
-- test-linux runs cargo test --locked --workspace. AppState::init opens the default audio device,
-  which hosted runners lack; .github/actions/headless-audio points ALSA at its userspace null PCM.
-  Keep the system dependencies shared with release packaging.
-- quality-windows runs workspace Clippy on windows-latest, which checks cfg(windows) code and test
-  targets with MSVC.
-- test-windows runs the workspace tests but skips only headless_scan_persists_track; WASAPI has no
-  equivalent headless device here. A name filter keeps any new Windows test enabled by default.
-- The Linux quality/test jobs and Windows test job cap CARGO_BUILD_JOBS at 4 and use
-  line-tables-only debug info. The nekonetease-ui build is the memory peak; full debug info also makes
-  Windows PDB linking much slower. Windows Clippy has no jobs cap because it does not reach the
-  codegen peak. Keep separate ci-clippy and ci-test rust-cache keys, and pass the same key on Linux
-  and Windows; the action adds OS and architecture to its cache key.
+- slint runs `cargo check --locked -p nekonetease-ui` to compile the Slint sources.
+- clippy runs workspace Clippy with `-D warnings` on Linux.
+- test-linux runs `cargo test --locked --workspace`. `AppState::init` opens the default audio
+  device, which hosted runners lack; `.github/actions/headless-audio` points ALSA at its userspace
+  null PCM. Keep system dependencies shared with release packaging.
+- The Linux clippy/test jobs cap `CARGO_BUILD_JOBS` at 2 and omit debug info. Line tables at the
+  workspace's current codegen/link peak exceeded the runner's memory; enabling them globally
+  without measuring that peak restores the failure. Slint's compile-only job and Windows's
+  compile-only test job keep line tables. The packaging regression test pins these supported
+  profiles and Linux concurrency limits.
+- Keep separate ci-clippy and ci-test rust-cache keys, with the same key on Linux and Windows;
+  the action adds OS and architecture to its cache key.
 
 The workflow checks Rust formatting, Slint compilation, Clippy, the Linux and Windows test suites,
 and RustSec advisories. Keep the quality job's needs list in sync with every check job. The

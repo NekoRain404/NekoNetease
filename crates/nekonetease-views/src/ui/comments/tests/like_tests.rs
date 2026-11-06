@@ -76,3 +76,28 @@ fn a_rollback_after_the_rows_moved_leaves_the_new_row_alone() -> Result<(), AppE
     assert!(matches!(other, Some(row) if row.remote_id.as_str() == "9" && row.liked_count == 12));
     Ok(())
 }
+
+#[test]
+fn an_old_failure_cannot_undo_a_newer_success() -> Result<(), AppError> {
+    let rows = model(vec![row("7", false, 3)]);
+    let Some(first) = like::apply(&rows, 0, "7", true) else {
+        return Err(AppError::NotFound("missing fixture row".into()));
+    };
+    like::apply(&rows, 0, "7", false);
+    like::apply(&rows, 0, "7", true);
+    like::rollback(&rows, &first);
+    assert!(matches!(rows.row_data(0), Some(row) if row.liked && row.liked_count == 4));
+    Ok(())
+}
+
+#[test]
+fn the_latest_failed_click_rolls_back_its_own_state() -> Result<(), AppError> {
+    let rows = model(vec![row("7", false, 3)]);
+    like::apply(&rows, 0, "7", true);
+    let Some(last) = like::apply(&rows, 0, "7", false) else {
+        return Err(AppError::NotFound("missing fixture row".into()));
+    };
+    like::rollback(&rows, &last);
+    assert!(matches!(rows.row_data(0), Some(row) if row.liked && row.liked_count == 4));
+    Ok(())
+}

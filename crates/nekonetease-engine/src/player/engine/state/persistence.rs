@@ -9,6 +9,13 @@ use crate::player::engine::types::{PersistableQueue, PersistedPlayback, Playback
 use nekonetease_core::entities::track::TrackSummary;
 
 impl PlayerState {
+    /// The local database row and position a playback save may update.
+    pub fn local_position(&self) -> Option<(i64, u64)> {
+        self.current_track()
+            .filter(|track| !track.file_path.is_empty())
+            .map(|track| (track.id, self.position_ms))
+    }
+
     /// The snapshot `queue.json` holds, for the two save sites to write.
     ///
     pub fn to_persisted(&self) -> PersistedPlayback {

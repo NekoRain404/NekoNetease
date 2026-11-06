@@ -1576,3 +1576,20 @@ fn a_replay_is_refused_unless_the_track_is_paused() {
         assert_eq!((actions, state.status), (Vec::new(), status), "{status:?}");
     }
 }
+
+#[test]
+fn only_a_local_source_has_a_database_resume_position() {
+    let mut state = PlayerState {
+        source: Some(make_summary(42, "Local song", 180_000)),
+        position_ms: 12_000,
+        ..PlayerState::default()
+    };
+    assert_eq!(state.local_position(), Some((42, 12_000)));
+
+    let mut cloud = (*make_summary(42, "Cloud song with the same ID", 180_000)).clone();
+    cloud.file_path.clear();
+    state.source = Some(Arc::new(cloud));
+    assert_eq!(state.local_position(), None);
+    state.source = None;
+    assert_eq!(state.local_position(), None);
+}

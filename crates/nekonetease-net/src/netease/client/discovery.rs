@@ -176,11 +176,12 @@ impl Client {
     }
 
     /// The replies under one comment. The floor route pages by a `time` cursor rather than an
-    /// offset, so this asks for the first page only and stamps each row with its parent.
+    /// offset. Preserve its exact cursor, including timestamps shared by adjacent pages.
     pub async fn comment_replies(
         &self,
         thread: CommentThread,
         parent_id: i64,
+        time: i64,
         limit: u64,
     ) -> Result<CommentPage> {
         if thread.id() <= 0 || parent_id <= 0 {
@@ -192,7 +193,7 @@ impl Client {
                 json!({
                     "parentCommentId": parent_id,
                     "threadId": thread.wire_id(),
-                    "time": -1,
+                    "time": time,
                     "limit": limit,
                 }),
             )
@@ -425,16 +426,21 @@ pub(super) fn decode_comment_page(
         .collect::<Vec<_>>();
     let count = u64::try_from(comments.len()).unwrap_or(u64::MAX);
     let total = number_as_u64(&payload["total"])
+        .or_else(|| number_as_u64(&payload["totalCount"]))
         .or_else(|| number_as_u64(&body["total"]))
         .filter(|total| *total > 0)
         .unwrap_or(count);
     let more = payload["more"]
         .as_bool()
+        .or_else(|| payload["hasMore"].as_bool())
         .or_else(|| payload["moreHot"].as_bool())
         .or_else(|| body["more"].as_bool())
         .or_else(|| body["moreHot"].as_bool())
         .unwrap_or(u64::try_from(entries.len()).unwrap_or(u64::MAX) >= limit);
-    Ok(CommentPage { comments, total, more, hot: sort.is_hot() })
+    let next_cursor = number_as_i64(&payload["time"])
+        .or_else(|| comments.last().map(|row| row.comment.time_ms))
+        .filter(|time| *time >= 0);
+    Ok(CommentPage { comments, total, more, hot: sort.is_hot(), next_cursor })
 }
 
 /// One row, tolerantly. The preview's six fields come off the comment object; the thread fields

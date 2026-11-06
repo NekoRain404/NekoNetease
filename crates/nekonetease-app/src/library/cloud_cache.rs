@@ -10,9 +10,11 @@
 //! directory and the filesystem is the whole index: no table, no reference sweep, no second source
 //! of truth to reconcile when an unlink fails.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use nekonetease_core::config::Paths;
@@ -20,6 +22,8 @@ use nekonetease_core::entities::cloud::{Quality, StreamTicket};
 use nekonetease_core::error::{AppError, AppResult, describe};
 use nekonetease_core::utils::atomic_file::write_with_sync;
 use nekonetease_net::services::net::range_reader::RangeReader;
+use parking_lot::Mutex;
+use tokio_util::sync::CancellationToken;
 
 /// The cache's share of the disk. Two gigabytes is roughly a hundred lossless albums' worth of
 /// tracks, or a day of high-bitrate streaming, which is the window an offline cache has to cover;
@@ -79,53 +83,174 @@ pub fn mark_used(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
-/// Downloads `ticket`'s stream into the cache and trims the store back under its cap.
-///
-/// `quality` is the tier the bytes are — the served level where the endpoint reported one, since
-/// keying a downgraded stream as the requested tier would replay it as something it is not.
-///
-/// `Ok(None)` means the ticket was deliberately not cached: a trial excerpt, or a body already
-/// announced as larger than [`ENTRY_MAX_BYTES`]. A failed download or a failed write is an error,
-/// and `write_with_sync` discards the partial file either way.
-pub async fn cache_stream(
-    paths: &Paths,
-    ticket: &StreamTicket,
-    quality: Quality,
-) -> AppResult<Option<PathBuf>> {
-    cache_stream_at(&paths.data_dir, ticket, quality).await
+/// Opportunistic downloads have no waiting queue. A permit stays inside the blocking worker,
+/// including when an async caller is cancelled, so the actual copies remain bounded.
+#[derive(Clone, Default)]
+pub struct CacheDownloads {
+    active: Arc<Mutex<HashSet<(i64, i64, String)>>>,
+    trim: Arc<Mutex<()>>,
 }
 
-/// [`cache_stream`] against a root the caller already holds, which is the form `CloudPlayback`
-/// can reach: it is handed the artwork directory rather than `Paths`.
-///
-/// The trial and size refusals live here so neither entry point can bypass one.
-pub async fn cache_stream_at(
-    data_dir: &Path,
-    ticket: &StreamTicket,
-    quality: Quality,
-) -> AppResult<Option<PathBuf>> {
-    if ticket.trial {
-        return Ok(None);
+struct DownloadPermit {
+    active: Arc<Mutex<HashSet<(i64, i64, String)>>>,
+    key: (i64, i64, String),
+}
+
+impl Drop for DownloadPermit {
+    fn drop(&mut self) {
+        self.active.lock().remove(&self.key);
     }
-    if ticket.size.is_some_and(|size| size > ENTRY_MAX_BYTES) {
-        return Ok(None);
+}
+
+impl CacheDownloads {
+    fn reserve(&self, account_id: i64, song_id: i64, quality: Quality) -> Option<DownloadPermit> {
+        let key = (account_id, song_id, quality.level().to_owned());
+        let mut active = self.active.lock();
+        if active.len() >= 2 || !active.insert(key.clone()) {
+            return None;
+        }
+        Some(DownloadPermit { active: self.active.clone(), key })
     }
 
-    let dir = cache_dir_at(data_dir);
-    let url = ticket.url.clone();
-    let song_id = ticket.song_id;
-    let format = ticket.format.clone();
-    tokio::task::spawn_blocking(move || {
-        let reader = RangeReader::open(&url)
-            .map_err(|error| AppError::network("Cloud cache download failed", error))?;
-        let entry = write_entry(&dir, song_id, quality, &format, reader, ENTRY_MAX_BYTES)?;
-        if let Err(error) = sweep_dir(&dir, SystemTime::now(), CACHE_MAX_BYTES, ENTRY_TTL) {
-            log::warn!("Cloud cache trim failed: {}", describe(&error));
+    fn start(
+        &self,
+        account_id: i64,
+        song_id: i64,
+        quality: Quality,
+        work: impl FnOnce() + Send + 'static,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let permit = self.reserve(account_id, song_id, quality)?;
+        Some(tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work();
+        }))
+    }
+
+    pub(crate) fn schedule(
+        &self,
+        data_dir: PathBuf,
+        account_id: i64,
+        ticket: StreamTicket,
+        summary: nekonetease_core::entities::track::TrackSummary,
+        cancellation: CancellationToken,
+    ) {
+        if ticket.trial
+            || ticket.restriction.is_some()
+            || ticket.url.is_empty()
+            || ticket.size.is_some_and(|size| size > ENTRY_MAX_BYTES)
+        {
+            return;
         }
-        Ok(Some(entry))
-    })
-    .await
-    .map_err(AppError::io_source)?
+        let quality = summary.stream.as_ref().map_or(Quality::default(), |stream| stream.level);
+        let trim = self.trim.clone();
+        let _worker = self.start(account_id, ticket.song_id, quality, move || {
+            if cancellation.is_cancelled() {
+                return;
+            }
+            let result = (|| {
+                // An authorized legacy cache hit can be enrolled without downloading it again.
+                let legacy = cached_stream_at(&data_dir, ticket.song_id, quality)
+                    .and_then(|path| File::open(path).ok());
+                let (reader, expected): (Box<dyn Read>, Option<u64>) = if let Some(file) = legacy {
+                    let length = file.metadata()?.len();
+                    (Box::new(file), Some(length))
+                } else {
+                    let reader = RangeReader::open(&ticket.url)
+                        .map_err(|error| AppError::network("Cloud cache download failed", error))?;
+                    let length = reader.byte_len().or(ticket.size);
+                    (
+                        Box::new(CompleteReader { reader, ticket_size: ticket.size, copied: 0 }),
+                        length,
+                    )
+                };
+                if expected.zip(ticket.size).is_some_and(|(actual, expected)| actual != expected) {
+                    return Err(AppError::Validation(
+                        "cloud cache length disagrees with the ticket".into(),
+                    ));
+                }
+                let path = write_entry_checked(
+                    &cache_dir_at(&data_dir).join(account_id.to_string()),
+                    ticket.song_id,
+                    quality,
+                    &ticket.format,
+                    CancelledReader { reader, cancellation: cancellation.clone() },
+                    ENTRY_MAX_BYTES,
+                    expected,
+                )?;
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                offline::record(&data_dir, account_id, &path, summary)?;
+                let _trim = trim.lock();
+                sweep_dir(&cache_dir_at(&data_dir), SystemTime::now(), CACHE_MAX_BYTES, ENTRY_TTL)?;
+                Ok::<_, AppError>(())
+            })();
+            if let Err(error) = result {
+                log::debug!("Cloud stream cache skipped: {}", describe(&error));
+            }
+        });
+    }
+}
+
+/// A range response may learn its complete length only on a later chunk. Validate at real
+/// EOF, before atomic publication, rather than trusting only the initial length snapshot.
+trait ByteLength: Read {
+    fn byte_length(&self) -> Option<u64>;
+}
+impl ByteLength for RangeReader {
+    fn byte_length(&self) -> Option<u64> {
+        self.byte_len()
+    }
+}
+struct CompleteReader<R> {
+    reader: R,
+    ticket_size: Option<u64>,
+    copied: u64,
+}
+impl<R: ByteLength> Read for CompleteReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.reader.read(buffer)?;
+        self.copied = self.copied.saturating_add(count as u64);
+        if count == 0
+            && !buffer.is_empty()
+            && [self.reader.byte_length(), self.ticket_size]
+                .into_iter()
+                .flatten()
+                .any(|length| length != self.copied)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "cloud cache response length changed or was incomplete",
+            ));
+        }
+        Ok(count)
+    }
+}
+
+struct CancelledReader<R> {
+    reader: R,
+    cancellation: CancellationToken,
+}
+
+impl<R: Read> Read for CancelledReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "cache cancelled",
+            ));
+        }
+        let read = self.reader.read(buffer)?;
+        // A blocking EOF read may return after account cancellation. Refuse publication even
+        // when the copy loop would otherwise accept that EOF as successful completion.
+        if self.cancellation.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "cache cancelled",
+            ));
+        }
+        Ok(read)
+    }
 }
 
 /// Streams `source` into an atomically written entry.
@@ -141,10 +266,25 @@ pub fn write_entry(
     source: impl Read,
     max_bytes: u64,
 ) -> AppResult<PathBuf> {
+    write_entry_checked(dir, song_id, quality, format, source, max_bytes, None)
+}
+
+fn write_entry_checked(
+    dir: &Path,
+    song_id: i64,
+    quality: Quality,
+    format: &str,
+    source: impl Read,
+    max_bytes: u64,
+    expected_bytes: Option<u64>,
+) -> AppResult<PathBuf> {
     let path = dir.join(entry_name(song_id, quality, extension_for(format)));
     let mut source = source.take(max_bytes + 1);
     write_with_sync(&path, |writer| {
         let written = std::io::copy(&mut source, writer)?;
+        if written == 0 || expected_bytes.is_some_and(|expected| expected != written) {
+            return Err(AppError::Validation("cloud cache response was incomplete".into()));
+        }
         if written > max_bytes {
             return Err(AppError::Validation(format!(
                 "cloud cache entry exceeded {max_bytes} bytes"
@@ -219,14 +359,35 @@ fn sweep_dir(dir: &Path, now: SystemTime, max_bytes: u64, ttl: Duration) -> AppR
 
     let mut report = SweepReport::default();
     let mut live = Vec::new();
+    let mut manifests = Vec::new();
     // Bytes an expired entry still holds: a removal that failed has to stay in the accounting, or
     // the store reads smaller than it is and the next pass has the same budget to spend again.
     let mut stuck_bytes = 0;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    let account_dirs: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            (name.to_str().and_then(|name| name.parse::<u64>().ok()).is_some()
+                && entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .then(|| entry.path())
+        })
+        .collect();
+    for account_dir in account_dirs {
+        entries.extend(std::fs::read_dir(account_dir)?.collect::<Result<Vec<_>, _>>()?);
+    }
+    for entry in entries {
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
+        if let Some(stem) = name.strip_suffix(".offline.json") {
+            // Inspect after expired media has retired its sidecar, independently of the
+            // directory iteration order. Only account for names this cache itself produces.
+            if parse_entry_name(&format!("{stem}.mp3")).is_some() {
+                manifests.push(entry.path());
+            }
+            continue;
+        }
         if parse_entry_name(&name).is_none() {
             continue;
         }
@@ -249,14 +410,30 @@ fn sweep_dir(dir: &Path, now: SystemTime, max_bytes: u64, ttl: Duration) -> AppR
     }
 
     let mut total: u64 = live.iter().map(|(_, len, _)| *len).sum();
+    for path in manifests {
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        if has_cached_format(&path.with_extension("")) {
+            // Metadata shares the media's lease and eviction, but consumes its own disk bytes.
+            // Counting each manifest once also handles multiple formats under the same key.
+            total += metadata.len();
+        } else if !retire(&path, metadata.len(), &mut report) {
+            stuck_bytes += metadata.len();
+        }
+    }
     if total > max_bytes {
         live.sort_by_key(|(_, _, modified)| *modified);
         for (path, len, _) in &live {
             if total <= max_bytes {
                 break;
             }
+            let freed_before = report.bytes_freed;
             if retire(path, *len, &mut report) {
-                total = total.saturating_sub(*len);
+                total = total.saturating_sub(report.bytes_freed - freed_before);
             }
         }
     }
@@ -264,11 +441,29 @@ fn sweep_dir(dir: &Path, now: SystemTime, max_bytes: u64, ttl: Duration) -> AppR
     Ok(report)
 }
 
+/// Both media and manifests share a stem ("7-lossless"). The manifest caller removes
+/// ".json" first; removing its remaining ".offline" or a media extension gives that stem.
+fn has_cached_format(path: &Path) -> bool {
+    CACHE_EXTENSIONS.iter().any(|extension| path.with_extension(extension).is_file())
+}
+
 fn retire(path: &Path, len: u64, report: &mut SweepReport) -> bool {
     match std::fs::remove_file(path) {
         Ok(()) => {
             report.removed += 1;
             report.bytes_freed += len;
+            // A format change can leave another valid file for the same song/tier. Its
+            // metadata shares the key and must survive retirement of the old format.
+            if path.file_name().and_then(|name| name.to_str()).and_then(parse_entry_name).is_some()
+                && !has_cached_format(path)
+            {
+                let manifest = path.with_extension("offline.json");
+                if let Ok(metadata) = manifest.metadata()
+                    && metadata.is_file()
+                {
+                    retire(&manifest, metadata.len(), report);
+                }
+            }
             true
         }
         Err(error) => {
@@ -278,6 +473,9 @@ fn retire(path: &Path, len: u64, report: &mut SweepReport) -> bool {
         }
     }
 }
+
+#[path = "cloud_cache_offline.rs"]
+pub(crate) mod offline;
 
 #[cfg(test)]
 #[path = "tests/cloud_cache_tests.rs"]

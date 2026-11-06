@@ -1,4 +1,5 @@
 import { Dialog } from "../globals/dialog.slint";
+import { MvDetail } from "../globals/mv-detail.slint";
 import { MvPlayer } from "../globals/mv-player.slint";
 import { Nav, NavEnterFrom } from "../globals/nav.slint";
 import { Onboarding } from "../globals/onboarding.slint";
@@ -162,6 +163,7 @@ export component ShortcutScope inherits FocusScope {
         // While the overlay is up it owns the keyboard: the transport underneath would act on
         // the same press, and the app's own shortcuts mean nothing over a video.
         if (MvPlayer.open) {
+            MvPlayer.activity-tick += 1;
             if (ev.text == Key.Space) {
                 MvPlayer.toggle-play();
                 return accept;
@@ -182,7 +184,7 @@ export component ShortcutScope inherits FocusScope {
                 MvPlayer.set-volume(clamp(MvPlayer.volume - 5, 0, 100));
                 return accept;
             }
-            if (ev.text == "f" || ev.text == "F") {
+            if (ev.text == "f" || ev.text == "F" || ev.text == Key.F11) {
                 MvPlayer.set-fullscreen(!MvPlayer.fullscreen);
                 return accept;
             }
@@ -191,6 +193,11 @@ export component ShortcutScope inherits FocusScope {
                 return accept;
             }
             return reject;
+        }
+
+        if (MvDetail.open && ev.text == Key.Space) {
+            if (!MvDetail.resolving) { MvDetail.play(); }
+            return accept;
         }
 
         // Bare seeks or steps the volume, Shift takes a bigger seek, Ctrl skips tracks

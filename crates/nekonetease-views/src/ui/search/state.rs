@@ -24,10 +24,11 @@ pub(crate) struct SearchUiState {
     /// string-valued in Slint and these rows never pass through the local SQLite projection.
     pub cloud_song_rows: Mutex<Vec<UiTrackListRow>>,
     pub cloud_entity_rows: Mutex<Vec<SearchEntityRow>>,
-    /// Request cursor for the current cloud search. The service owns the page size; views only
-    /// ask for a direction and cannot construct an out-of-range offset.
+    /// Requested kind and offset, retained on failure so Retry asks for the same page.
     pub cloud_search_kind: Mutex<SearchKind>,
     pub cloud_search_offset: Mutex<u64>,
+    /// The last successful page. Navigation starts here even when the requested next page fails.
+    pub(super) cloud_results_request: Mutex<Option<super::fetch::SearchRequest>>,
     /// Favorite toggles made from the visible page, kept until the next fetch so a cached sort or
     /// compact/full re-apply cannot repaint the stale server snapshot.
     pub cloud_favorite_overrides: Mutex<HashMap<i64, bool>>,
@@ -65,6 +66,7 @@ impl SearchUiState {
             cloud_entity_rows: Mutex::new(Vec::new()),
             cloud_search_kind: Mutex::new(SearchKind::Songs),
             cloud_search_offset: Mutex::new(0),
+            cloud_results_request: Mutex::new(None),
             cloud_favorite_overrides: Mutex::new(HashMap::new()),
             recent: Mutex::new(Vec::new()),
             hot_searches: Mutex::new(Vec::new()),
@@ -76,6 +78,35 @@ impl SearchUiState {
             sort: Mutex::new(ViewSort { field: "rank".to_owned(), dir: SortDir::Asc }),
             applied_selection: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub(super) fn adjacent_page_offset(&self, direction: i32) -> u64 {
+        let current = self.cloud_results_request.lock().map_or(0, |request| request.offset);
+        if direction < 0 {
+            current.saturating_sub(super::fetch::SEARCH_PAGE_SIZE)
+        } else {
+            current.saturating_add(super::fetch::SEARCH_PAGE_SIZE)
+        }
+    }
+
+    /// A different query or category invalidates the cached rows as well as the visible model.
+    /// Otherwise a failed category switch could resurrect the old songs on sort or Show all.
+    pub(super) fn prepare_cloud_request(&self, query: &str, kind: SearchKind) -> bool {
+        let keep_results = self.can_keep_results(query, kind);
+        query.clone_into(&mut self.last_query.lock());
+        if !keep_results {
+            self.cloud_favorite_overrides.lock().clear();
+            self.cloud_results.lock().take();
+            self.cloud_song_rows.lock().clear();
+            self.cloud_entity_rows.lock().clear();
+            self.cloud_results_request.lock().take();
+        }
+        keep_results
+    }
+
+    pub(super) fn can_keep_results(&self, query: &str, kind: SearchKind) -> bool {
+        self.last_query.lock().as_str() == query
+            && self.cloud_results_request.lock().is_some_and(|request| request.kind == kind)
     }
 }
 

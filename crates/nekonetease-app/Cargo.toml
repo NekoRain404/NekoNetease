@@ -64,6 +64,7 @@ zip.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+nekonetease-net = { path = "../nekonetease-net", features = ["test-support"] }
 nekonetease-audio = { path = "../nekonetease-audio" }
 nekonetease-testkit = { path = "../nekonetease-testkit" }
 tokio = { workspace = true, features = ["test-util"] }

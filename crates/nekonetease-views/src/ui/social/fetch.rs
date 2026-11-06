@@ -12,10 +12,7 @@ use nekonetease_ui::AppWindow;
 use slint::{ComponentHandle, SharedString};
 
 use super::rows;
-use super::{
-    SocialUi, append_unique, empty_rows, is_current, next, page_is, replace_rows, rows_of,
-    same_session,
-};
+use super::{SocialUi, append_page, empty_rows, is_current, next, page_is, same_session};
 
 const EVENT_PAGE: u32 = 20;
 const PLAYLIST_PAGE: u32 = 30;
@@ -111,11 +108,9 @@ fn apply_playlists(
             match result {
                 Ok(page) => {
                     let incoming: Vec<_> = page.playlists.iter().map(rows::playlist_row).collect();
-                    let mut existing =
-                        if more { rows_of(&social_ui.get_playlists()) } else { Vec::new() };
                     let returned = incoming.len();
-                    let added = append_unique(&mut existing, incoming, |row| row.id.to_string());
-                    replace_rows(&social_ui.get_playlists(), existing);
+                    let added =
+                        append_page(&social_ui.get_playlists(), incoming, |row| row.id.to_string());
                     *social.playlists_offset.lock() = offset + u64::try_from(returned).unwrap_or(0);
                     social_ui.set_playlists_has_more(page.has_more && added > 0);
                 }
@@ -182,10 +177,8 @@ fn apply_events(
             match result {
                 Ok(page) => {
                     let incoming: Vec<_> = page.events.iter().map(rows::event_row).collect();
-                    let mut existing =
-                        if more { rows_of(&social_ui.get_events()) } else { Vec::new() };
-                    let added = append_unique(&mut existing, incoming, |row| row.id.to_string());
-                    replace_rows(&social_ui.get_events(), existing);
+                    let added =
+                        append_page(&social_ui.get_events(), incoming, |row| row.id.to_string());
                     *social.events_before.lock() = page.next_before;
                     social_ui.set_events_has_more(page.next_before.is_some() && added > 0);
                     social_ui.set_events_more_error(SharedString::default());
@@ -255,11 +248,9 @@ fn apply_conversations(
                     let incoming: Vec<_> =
                         page.conversations.iter().map(rows::conversation_row).collect();
                     let returned = incoming.len();
-                    let mut existing =
-                        if more { rows_of(&social_ui.get_conversations()) } else { Vec::new() };
-                    let added =
-                        append_unique(&mut existing, incoming, |row| row.peer_id.to_string());
-                    replace_rows(&social_ui.get_conversations(), existing);
+                    let added = append_page(&social_ui.get_conversations(), incoming, |row| {
+                        row.peer_id.to_string()
+                    });
                     *social.conversations_offset.lock() =
                         offset + u64::try_from(returned).unwrap_or(0);
                     social_ui.set_conversations_has_more(page.has_more && added > 0);
@@ -329,10 +320,8 @@ fn apply_messages(
             match result {
                 Ok(page) => {
                     let incoming: Vec<_> = page.messages.iter().map(rows::message_row).collect();
-                    let mut existing =
-                        if more { rows_of(&social_ui.get_messages()) } else { Vec::new() };
-                    let added = append_unique(&mut existing, incoming, |row| row.id.to_string());
-                    replace_rows(&social_ui.get_messages(), existing);
+                    let added =
+                        append_page(&social_ui.get_messages(), incoming, |row| row.id.to_string());
                     let cursor = page
                         .messages
                         .last()
@@ -404,10 +393,8 @@ fn apply_notices(social: &Arc<SocialUi>, ui: &AppWindow, before: Option<i64>, to
             match result {
                 Ok(page) => {
                     let incoming: Vec<_> = page.notices.iter().map(rows::notice_row).collect();
-                    let mut existing =
-                        if more { rows_of(&social_ui.get_notices()) } else { Vec::new() };
-                    let added = append_unique(&mut existing, incoming, |row| row.id.to_string());
-                    replace_rows(&social_ui.get_notices(), existing);
+                    let added =
+                        append_page(&social_ui.get_notices(), incoming, |row| row.id.to_string());
                     let cursor = page
                         .notices
                         .last()

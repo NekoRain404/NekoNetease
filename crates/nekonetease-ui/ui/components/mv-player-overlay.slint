@@ -4,6 +4,7 @@ import { PopupHighlight } from "../globals/shell.slint";
 import { IconButton } from "icon-button.slint";
 import { SliderTrack } from "slider-track.slint";
 import { MvQualityMenu } from "mv-quality-menu.slint";
+import { MvSurfaceTouch } from "mv-surface-touch.slint";
 import { MvVolume } from "mv-volume.slint";
 
 // The full-window MV surface: the video under a title scrim and a transport bar. Mounted while
@@ -26,6 +27,10 @@ export component MvPlayerOverlay inherits Rectangle {
     // A local mirror because `changed` takes no path expression on a global.
     property <bool> watched-fullscreen: MvPlayer.fullscreen;
     changed watched-fullscreen => { root.wake(); }
+    property <bool> watched-playing: MvPlayer.playing;
+    changed watched-playing => { root.wake(); }
+    property <int> watched-activity: MvPlayer.activity-tick;
+    changed watched-activity => { root.wake(); }
     // A tier pick restarts the stream with the pointer still on the menu, which is not movement
     // over the picture.
     property <int> watched-quality: MvPlayer.quality;
@@ -41,12 +46,12 @@ export component MvPlayerOverlay inherits Rectangle {
         root.idle-ticks = 10;
     }
 
-    // Idle is the only gate: a paused video fades its controls like a playing one, and any
-    // pointer movement, hover or open menu brings them back. A held thumb counts as activity —
+    // Pausing keeps the transport visible. A held thumb counts as activity —
     // the bar sliding out from under the pointer mid-drag reads as the control being taken away.
     Timer {
         interval: 250ms;
-        running: root.chrome-visible && !root.chrome-hovered && !root.menu-open
+        running: root.chrome-visible && MvPlayer.playing && !MvPlayer.loading
+            && !MvPlayer.quality-loading && !root.chrome-hovered && !root.menu-open
             && !timeline.pressed;
         triggered => {
             if (root.idle-ticks > 0) {
@@ -60,17 +65,19 @@ export component MvPlayerOverlay inherits Rectangle {
 
     // Opaque and covering, so nothing behind the video takes clicks. Movement here — the picture,
     // the letterbox — is what brings faded chrome back.
-    TouchArea {
-        width: 100%;
-        height: 100%;
-        moved => { root.wake(); }
-    }
-
     if MvPlayer.has-frame: Image {
         source: MvPlayer.frame;
         width: 100%;
         height: 100%;
         image-fit: contain;
+    }
+
+    MvSurfaceTouch {
+        width: 100%;
+        height: 100%;
+        can-toggle: !MvPlayer.loading;
+        activity => { root.wake(); }
+        toggle => { MvPlayer.toggle-play(); }
     }
 
     if !MvPlayer.has-frame && MvPlayer.error == "": VerticalLayout {
@@ -105,7 +112,7 @@ export component MvPlayerOverlay inherits Rectangle {
     Rectangle {
         y: 0;
         width: 100%;
-        height: 64px;
+        height: root.height < 160px ? 36px : 64px;
         background: Theme.crust.transparentize(0.55);
         opacity: root.chrome-visible ? 1.0 : 0.0;
         animate opacity { duration: Theme.dur-med; easing: ease-in-out; }
@@ -128,10 +135,12 @@ export component MvPlayerOverlay inherits Rectangle {
 
             quality-menu := MvQualityMenu {
                 menu-id: "mv-quality";
-                tooltip-text: "";
+                enabled: root.chrome-visible && !MvPlayer.loading;
+                tooltip-text: MvPlayer.quality-loading ? @tr("Loading…") : "\{MvPlayer.quality}p";
             }
 
             fullscreen-btn := IconButton {
+                button-enabled: root.chrome-visible;
                 icon: MvPlayer.fullscreen ? "minimize" : "crop_square";
                 diameter: 36px;
                 icon-size: 20px;
@@ -142,6 +151,7 @@ export component MvPlayerOverlay inherits Rectangle {
             }
 
             close-btn := IconButton {
+                button-enabled: root.chrome-visible;
                 icon: "close";
                 diameter: 36px;
                 icon-size: 20px;
@@ -158,20 +168,21 @@ export component MvPlayerOverlay inherits Rectangle {
     Rectangle {
         y: root.height - self.height;
         width: 100%;
-        height: 72px;
+        height: root.height < 160px ? 44px : 72px;
         background: Theme.crust;
         opacity: root.chrome-visible ? 1.0 : 0.0;
         animate opacity { duration: Theme.dur-med; easing: ease-in-out; }
 
         HorizontalLayout {
-            padding-left: Theme.pad-lg;
-            padding-right: Theme.pad-lg;
-            spacing: Theme.pad-md;
+            padding-left: root.width < 600px ? Theme.pad-sm : Theme.pad-lg;
+            padding-right: root.width < 600px ? Theme.pad-sm : Theme.pad-lg;
+            spacing: root.width < 600px ? Theme.pad-xs : Theme.pad-md;
             alignment: center;
 
             VerticalLayout {
             alignment: center;
             play-btn := IconButton {
+                button-enabled: root.chrome-visible && !MvPlayer.loading;
                 icon: MvPlayer.playing ? "pause" : "play_arrow";
                 filled: MvPlayer.playing;
                 diameter: 40px;
@@ -195,7 +206,7 @@ export component MvPlayerOverlay inherits Rectangle {
 
             timeline := SliderTrack {
                 horizontal-stretch: 1;
-                min-width: 160px;
+                min-width: 48px;
                 height: 24px;
                 value: root.progress();
                 // Faded chrome still hit-tests, so an invisible bar would swallow a click meant
@@ -212,7 +223,7 @@ export component MvPlayerOverlay inherits Rectangle {
                 }
             }
 
-            Text {
+            if root.width >= 420px: Text {
                 height: 24px;
                 text: Theme.format-duration(MvPlayer.duration-ms);
                 color: Theme.subtext0;
@@ -223,6 +234,7 @@ export component MvPlayerOverlay inherits Rectangle {
             }
 
             volume-slider := MvVolume {
+                compact: root.width < 600px;
                 slider-enabled: root.chrome-visible;
             }
         }
@@ -234,7 +246,9 @@ export component MvPlayerOverlay inherits Rectangle {
         width: 100%;
         height: 100%;
         enabled: !root.chrome-visible;
-        moved => { root.wake(); }
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.move) { root.wake(); }
+        }
         // A press without movement would otherwise wake nothing and also reach no control.
         clicked => { root.wake(); }
     }

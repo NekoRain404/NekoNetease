@@ -25,6 +25,9 @@ export global MvPlayer {
     // True while the window is fullscreen because of this overlay, so the button, the keys and
     // Escape all read one flag.
     in-out property <bool> fullscreen: false;
+    // A keyboard command wakes both transports without coupling them to every progress tick.
+    in-out property <int> activity-tick: 0;
+    in-out property <bool> quality-loading: false;
 
     callback close();
     callback toggle-play();
